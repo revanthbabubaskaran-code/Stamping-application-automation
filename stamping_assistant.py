@@ -1349,8 +1349,11 @@ class PortalWorker(threading.Thread):
             if not self._logged_in():
                 return None
             body = self._norm(page.locator("body").inner_text(timeout=1500))
-            if (self._find_visible_submit() is not None and self._find_visible_edit() is not None
-                    and ("previous verification certificate information" in body or "stamping confirmation" in body)):
+            # The review page's stable signature is the paired Submit/Edit
+            # controls. Headings vary between portal revisions, so do not
+            # require a particular heading to recognize a page the user has
+            # already advanced to manually.
+            if self._find_visible_submit() is not None and self._find_visible_edit() is not None:
                 return 3
             for table in page.locator("table:visible").all():
                 headers = self._norm(" ".join(table.locator("tr").all_inner_texts()[:3]))
@@ -2706,19 +2709,44 @@ class PortalWorker(threading.Thread):
 
     def _click_next(self, expected_page):
         page = self.page
+        target_step = 3 if expected_page == "final application page" else 2
+        # The user may have advanced manually while correcting the portal.
+        # Respect that position instead of looking for a Next button that no
+        # longer exists on the destination page.
+        current_step = self._detect_current_workflow_step()
+        if current_step is not None and current_step >= target_step:
+            return
         next_button = None
-        visible_labels = []
         for candidate in page.locator("button:visible,input[type='button']:visible,input[type='submit']:visible,[role='button']:visible,a:visible").all():
             try:
-                label = " ".join(filter(None, [candidate.inner_text(timeout=500), candidate.get_attribute("value"), candidate.get_attribute("aria-label")])).strip()
-                if label:
-                    visible_labels.append(label)
+                label = " ".join(filter(None, [
+                    candidate.inner_text(timeout=500),
+                    candidate.get_attribute("value"),
+                    candidate.get_attribute("aria-label"),
+                    candidate.get_attribute("title"),
+                    candidate.evaluate("el => el.textContent || ''"),
+                ])).strip()
                 if re.search(r"\bnext\b", label, re.I) and candidate.is_enabled():
                     next_button = candidate
             except Exception:
                 continue
         if next_button is None:
-            raise RuntimeError(f"Could not find the Next control for the {expected_page}. Review the current portal page.")
+            # Prefer the browser's accessible button name when the portal
+            # renders a visually labeled button with empty innerText.
+            try:
+                accessible = page.get_by_role("button", name=re.compile(r"^\s*next\s*$", re.I)).first
+                if accessible.count() and accessible.is_visible() and accessible.is_enabled():
+                    next_button = accessible
+            except Exception:
+                pass
+        if next_button is None:
+            current_step = self._detect_current_workflow_step()
+            if current_step is not None and current_step >= target_step:
+                return
+            raise RuntimeError(
+                f"Could not find a visible Next control for the {expected_page}. "
+                "The automation left the current portal page unchanged; use its visible Next button manually, then retry."
+            )
         previous_url = page.url
         previous_signature = self._visible_form_signature()
         # The portal's Next handler can finish the click and start a slow
