@@ -4216,7 +4216,7 @@ class App(tk.Tk):
         style = ttk.Style(self)
         style.theme_use("clam")
         self._apply_theme(self._system_dark_mode())
-        style.configure("TButton", font=("Segoe UI Semibold", 12), padding=(14, 10))
+        style.configure("TButton", font=("Segoe UI Semibold", 14), padding=(16, 12))
 
     @staticmethod
     def _copy_text_to_clipboard(value, widget):
@@ -4318,7 +4318,7 @@ class App(tk.Tk):
         ttk.Label(body, text="Select the message or use Copy error to paste it into an update.", wraplength=680).pack(anchor="w", pady=(0, 8))
         text_frame = ttk.Frame(body)
         text_frame.pack(fill="both", expand=True)
-        text = tk.Text(text_frame, wrap="word", font=("Consolas", 12), bg=p["card"], fg=p["fg"], insertbackground=p["fg"], selectbackground=p["selection"], relief="solid", borderwidth=1, padx=10, pady=10)
+        text = tk.Text(text_frame, wrap="word", font=("Consolas", 14), bg=p["card"], fg=p["fg"], insertbackground=p["fg"], selectbackground=p["selection"], relief="solid", borderwidth=1, padx=12, pady=12)
         scrollbar = ttk.Scrollbar(text_frame, orient="vertical", command=text.yview)
         text.configure(yscrollcommand=scrollbar.set)
         text.pack(side="left", fill="both", expand=True)
@@ -4376,10 +4376,10 @@ class App(tk.Tk):
                 feedback.set(f"Saved error text to {path}")
             except OSError as exc:
                 feedback.set(f"Could not save error text: {exc}")
-        tk.Button(footer, text="Copy error", command=copy_error, bg=p.get("accent", "#1261a0"), fg="#ffffff", activebackground=p.get("accent_active", p.get("accent", "#1261a0")), activeforeground="#ffffff", font=("Segoe UI Semibold", 12), padx=16, pady=9, relief="flat", borderwidth=0, highlightthickness=0).pack(side="left")
-        tk.Button(footer, text="Select all", command=select_all, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#243247"), activebackground=p.get("border", "#c5ccd6"), font=("Segoe UI Semibold", 12), padx=16, pady=9, relief="solid", borderwidth=1, highlightthickness=0).pack(side="left", padx=(8, 0))
-        tk.Button(footer, text="Save error…", command=save_error, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#243247"), activebackground=p.get("border", "#c5ccd6"), font=("Segoe UI Semibold", 12), padx=16, pady=9, relief="solid", borderwidth=1, highlightthickness=0).pack(side="left", padx=(8, 0))
-        tk.Button(footer, text="Close", command=dialog.destroy, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#243247"), activebackground=p.get("border", "#c5ccd6"), font=("Segoe UI Semibold", 12), padx=16, pady=9, relief="solid", borderwidth=1, highlightthickness=0).pack(side="right")
+        tk.Button(footer, text="Copy error", command=copy_error, bg=p.get("accent", "#0b4f8a"), fg="#ffffff", activebackground=p.get("accent_active", p.get("accent", "#0b4f8a")), activeforeground="#ffffff", font=("Segoe UI Semibold", 14), padx=18, pady=11, relief="flat", borderwidth=0, highlightthickness=0).pack(side="left")
+        tk.Button(footer, text="Select all", command=select_all, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#101828"), activebackground=p.get("border", "#667085"), font=("Segoe UI Semibold", 14), padx=18, pady=11, relief="solid", borderwidth=1, highlightthickness=0).pack(side="left", padx=(8, 0))
+        tk.Button(footer, text="Save error…", command=save_error, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#101828"), activebackground=p.get("border", "#667085"), font=("Segoe UI Semibold", 14), padx=18, pady=11, relief="solid", borderwidth=1, highlightthickness=0).pack(side="left", padx=(8, 0))
+        tk.Button(footer, text="Close", command=dialog.destroy, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#101828"), activebackground=p.get("border", "#667085"), font=("Segoe UI Semibold", 14), padx=18, pady=11, relief="solid", borderwidth=1, highlightthickness=0).pack(side="right")
         text.bind("<Control-a>", select_all)
         text.bind("<Control-A>", select_all)
         text.bind("<Control-c>", copy_error)
@@ -4400,9 +4400,9 @@ class App(tk.Tk):
         previous = getattr(self, "palette", {"bg": "#f3f6fa", "card": "#ffffff", "muted": "#62738a"})
         self.theme_is_dark = dark
         if dark:
-            self.palette = {"bg": "#171a21", "card": "#222630", "fg": "#e6e9ef", "muted": "#aab3c2", "title": "#f3f5f8", "input": "#171a21", "border": "#485162", "accent": "#2478bd", "accent_active": "#1b6098", "selection": "#315b7d"}
+            self.palette = {"bg": "#101318", "card": "#1c222b", "fg": "#f5f7fa", "muted": "#d0d7e2", "title": "#ffffff", "input": "#10151d", "disabled_input": "#303844", "border": "#657184", "accent": "#17679c", "accent_active": "#124f78", "selection": "#315f82"}
         else:
-            self.palette = {"bg": "#f3f6fa", "card": "#ffffff", "fg": "#243247", "muted": "#62738a", "title": "#172b4d", "input": "#ffffff", "border": "#c5ccd6", "accent": "#1261a0", "accent_active": "#0c4b7d", "selection": "#b7d7f0"}
+            self.palette = {"bg": "#f1f4f8", "card": "#ffffff", "fg": "#101828", "muted": "#475467", "title": "#102a4c", "input": "#ffffff", "disabled_input": "#e4e7ec", "border": "#667085", "accent": "#0b4f8a", "accent_active": "#083b68", "selection": "#c8e1f3"}
         p = self.palette
         self.configure(bg=p["bg"])
         if hasattr(self, "scroll_canvas"):
@@ -4410,26 +4410,29 @@ class App(tk.Tk):
         style = ttk.Style(self)
         style.configure("TFrame", background=p["bg"])
         style.configure("Card.TFrame", background=p["card"])
-        style.configure("TLabel", background=p["bg"], foreground=p["fg"], font=("Segoe UI", 13))
-        style.configure("Title.TLabel", background=p["bg"], foreground=p["title"], font=("Segoe UI Semibold", 24))
-        style.configure("Sub.TLabel", background=p["bg"], foreground=p["muted"], font=("Segoe UI", 13))
-        style.configure("Section.TLabel", background=p["card"], foreground=p["title"], font=("Segoe UI Semibold", 15))
-        style.configure("Card.TLabel", background=p["card"], foreground=p["fg"], font=("Segoe UI", 13))
-        style.configure("Muted.Card.TLabel", background=p["card"], foreground=p["muted"], font=("Segoe UI", 12))
-        style.configure("TEntry", fieldbackground=p["input"], foreground=p["fg"], bordercolor=p["border"], font=("Segoe UI", 13), padding=5)
-        style.configure("TCombobox", fieldbackground=p["input"], background=p["card"], foreground=p["fg"], arrowcolor=p["fg"], font=("Segoe UI", 13), padding=5)
-        style.map("TCombobox", fieldbackground=[("readonly", p["input"])], foreground=[("readonly", p["fg"])], selectbackground=[("readonly", p["selection"])], selectforeground=[("readonly", p["fg"])])
-        style.configure("TCheckbutton", background=p["card"], foreground=p["fg"], font=("Segoe UI", 13), padding=4)
+        disabled_fg = "#b7c0ce" if dark else "#475467"
+        style.configure("TLabel", background=p["bg"], foreground=p["fg"], font=("Segoe UI", 15))
+        style.configure("Title.TLabel", background=p["bg"], foreground=p["title"], font=("Segoe UI Semibold", 27))
+        style.configure("Sub.TLabel", background=p["bg"], foreground=p["muted"], font=("Segoe UI", 15))
+        style.configure("Section.TLabel", background=p["card"], foreground=p["title"], font=("Segoe UI Semibold", 17))
+        style.configure("Card.TLabel", background=p["card"], foreground=p["fg"], font=("Segoe UI", 15))
+        style.configure("Muted.Card.TLabel", background=p["card"], foreground=p["muted"], font=("Segoe UI", 14))
+        style.configure("TEntry", fieldbackground=p["input"], foreground=p["fg"], bordercolor=p["border"], font=("Segoe UI", 15), padding=(7, 7))
+        style.map("TEntry", fieldbackground=[("disabled", p["disabled_input"])], foreground=[("disabled", disabled_fg)])
+        style.configure("TCombobox", fieldbackground=p["input"], background=p["card"], foreground=p["fg"], arrowcolor=p["fg"], font=("Segoe UI", 15), padding=(7, 7))
+        style.map("TCombobox", fieldbackground=[("disabled", p["disabled_input"]), ("readonly", p["input"])], foreground=[("disabled", disabled_fg), ("readonly", p["fg"])], selectbackground=[("readonly", p["selection"])], selectforeground=[("readonly", p["fg"])])
+        style.configure("TCheckbutton", background=p["card"], foreground=p["fg"], font=("Segoe UI", 15), padding=5)
         style.map("TCheckbutton", background=[("active", p["card"])], foreground=[("disabled", p["muted"])])
-        style.configure("TButton", background=p["card"], foreground=p["fg"], font=("Segoe UI Semibold", 12), padding=(14, 10))
-        style.map("TButton", background=[("active", p["border"]), ("disabled", p["bg"])], foreground=[("disabled", p["muted"])])
-        style.configure("Primary.TButton", background=p["accent"], foreground="white", font=("Segoe UI Semibold", 12), padding=(14, 10))
+        style.configure("TButton", background=p["card"], foreground=p["fg"], font=("Segoe UI Semibold", 14), padding=(16, 12))
+        style.map("TButton", background=[("active", p["border"]), ("disabled", p["bg"])], foreground=[("disabled", disabled_fg)])
+        style.configure("Primary.TButton", background=p["accent"], foreground="white", font=("Segoe UI Semibold", 14), padding=(16, 12))
         style.map("Primary.TButton", background=[("active", p["accent_active"])])
         style.configure("Vertical.TScrollbar", background=p["card"], troughcolor=p["bg"], arrowcolor=p["fg"])
         self.option_add("*TCombobox*Listbox.background", p["input"])
         self.option_add("*TCombobox*Listbox.foreground", p["fg"])
         self.option_add("*TCombobox*Listbox.selectBackground", p["selection"])
         self.option_add("*TCombobox*Listbox.selectForeground", p["fg"])
+        self.option_add("*TCombobox*Listbox.font", ("Segoe UI", 15))
         for widget in self.winfo_children():
             self._retheme_widgets(widget, previous)
 
