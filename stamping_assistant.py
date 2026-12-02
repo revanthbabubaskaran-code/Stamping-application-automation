@@ -1576,6 +1576,10 @@ class PortalWorker(threading.Thread):
         except Exception:
             rows = []
         normalized_rows = [self._norm(row) for row in rows]
+        try:
+            final_review_text = self._norm(self.page.locator("body").inner_text(timeout=3000))
+        except Exception:
+            final_review_text = ""
         for index, machine in enumerate(machines, 1):
             cv_number = str(machine.get("Previous CV number", "")).strip()
             if not cv_number:
@@ -1588,14 +1592,15 @@ class PortalWorker(threading.Thread):
             if matched_row is None and len(machines) == 1:
                 # A single machine has one possible CV, so the portal may not
                 # expose a selectable CV value in the machine row/review.
-                # Locate its final row by machine number and still validate
-                # the other captured machine details.
+                # Some portal versions render its review as nested divs or
+                # responsive cards rather than a table row. Confirm the
+                # unique machine number anywhere in that final review and
+                # validate its other captured values against the same visible
+                # review content.
                 matched_row = next((row for row in normalized_rows
                                     if machine_norm and machine_norm in row), None)
-                if matched_row is None:
-                    item_norm = self._norm(machine.get("Instrument description", ""))
-                    matched_row = next((row for row in normalized_rows
-                                        if item_norm and item_norm in row), None)
+                if matched_row is None and machine_norm and machine_norm in final_review_text:
+                    matched_row = final_review_text
             if matched_row is None:
                 if len(machines) == 1:
                     required_blank.append(f"Final review did not confirm the single machine row for {machine_number or machine.get('Instrument description', '(unavailable)')}")
