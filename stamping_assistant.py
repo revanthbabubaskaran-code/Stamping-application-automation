@@ -4221,7 +4221,7 @@ class App(tk.Tk):
         style = ttk.Style(self)
         style.theme_use("clam")
         self._apply_theme(self._system_dark_mode())
-        style.configure("TButton", font=("Segoe UI Semibold", max(9, int(round(14 * self.text_zoom)))), padding=(16, 12))
+        style.configure("TButton", font=("Segoe UI Semibold", max(9, int(round(14 * 0.8 * self.text_zoom)))), padding=(16, 12))
 
     @staticmethod
     def _copy_text_to_clipboard(value, widget):
@@ -4305,6 +4305,8 @@ class App(tk.Tk):
     def _show_copyable_error(self, title, message, parent=None):
         """Show an error in selectable text with a one-click copy action."""
         p = getattr(self, "palette", {"bg": "#f3f6fa", "card": "#ffffff", "fg": "#243247", "border": "#c5ccd6", "selection": "#b7d7f0"})
+        text_scale = 0.8 * getattr(self, "text_zoom", 1.0)
+        readable_font = max(9, int(round(14 * text_scale)))
         dialog = tk.Toplevel(parent or self)
         dialog.title(title)
         dialog.configure(bg=p["bg"])
@@ -4323,7 +4325,7 @@ class App(tk.Tk):
         ttk.Label(body, text="Select the message or use Copy error to paste it into an update.", wraplength=680).pack(anchor="w", pady=(0, 8))
         text_frame = ttk.Frame(body)
         text_frame.pack(fill="both", expand=True)
-        text = tk.Text(text_frame, wrap="word", font=("Consolas", 14), bg=p["card"], fg=p["fg"], insertbackground=p["fg"], selectbackground=p["selection"], relief="solid", borderwidth=1, padx=12, pady=12)
+        text = tk.Text(text_frame, wrap="word", font=("Consolas", readable_font), bg=p["card"], fg=p["fg"], insertbackground=p["fg"], selectbackground=p["selection"], relief="solid", borderwidth=1, padx=12, pady=12)
         scrollbar = ttk.Scrollbar(text_frame, orient="vertical", command=text.yview)
         text.configure(yscrollcommand=scrollbar.set)
         text.pack(side="left", fill="both", expand=True)
@@ -4381,10 +4383,10 @@ class App(tk.Tk):
                 feedback.set(f"Saved error text to {path}")
             except OSError as exc:
                 feedback.set(f"Could not save error text: {exc}")
-        tk.Button(footer, text="Copy error", command=copy_error, bg=p.get("accent", "#0b4f8a"), fg="#ffffff", activebackground=p.get("accent_active", p.get("accent", "#0b4f8a")), activeforeground="#ffffff", font=("Segoe UI Semibold", 14), padx=18, pady=11, relief="flat", borderwidth=0, highlightthickness=0).pack(side="left")
-        tk.Button(footer, text="Select all", command=select_all, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#101828"), activebackground=p.get("border", "#667085"), font=("Segoe UI Semibold", 14), padx=18, pady=11, relief="solid", borderwidth=1, highlightthickness=0).pack(side="left", padx=(8, 0))
-        tk.Button(footer, text="Save error…", command=save_error, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#101828"), activebackground=p.get("border", "#667085"), font=("Segoe UI Semibold", 14), padx=18, pady=11, relief="solid", borderwidth=1, highlightthickness=0).pack(side="left", padx=(8, 0))
-        tk.Button(footer, text="Close", command=dialog.destroy, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#101828"), activebackground=p.get("border", "#667085"), font=("Segoe UI Semibold", 14), padx=18, pady=11, relief="solid", borderwidth=1, highlightthickness=0).pack(side="right")
+        tk.Button(footer, text="Copy error", command=copy_error, bg=p.get("accent", "#0b4f8a"), fg="#ffffff", activebackground=p.get("accent_active", p.get("accent", "#0b4f8a")), activeforeground="#ffffff", font=("Segoe UI Semibold", readable_font), padx=18, pady=11, relief="flat", borderwidth=0, highlightthickness=0).pack(side="left")
+        tk.Button(footer, text="Select all", command=select_all, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#101828"), activebackground=p.get("border", "#667085"), font=("Segoe UI Semibold", readable_font), padx=18, pady=11, relief="solid", borderwidth=1, highlightthickness=0).pack(side="left", padx=(8, 0))
+        tk.Button(footer, text="Save error…", command=save_error, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#101828"), activebackground=p.get("border", "#667085"), font=("Segoe UI Semibold", readable_font), padx=18, pady=11, relief="solid", borderwidth=1, highlightthickness=0).pack(side="left", padx=(8, 0))
+        tk.Button(footer, text="Close", command=dialog.destroy, bg=p.get("card", "#ffffff"), fg=p.get("fg", "#101828"), activebackground=p.get("border", "#667085"), font=("Segoe UI Semibold", readable_font), padx=18, pady=11, relief="solid", borderwidth=1, highlightthickness=0).pack(side="right")
         text.bind("<Control-a>", select_all)
         text.bind("<Control-A>", select_all)
         text.bind("<Control-c>", copy_error)
@@ -4409,7 +4411,8 @@ class App(tk.Tk):
         else:
             self.palette = {"bg": "#f1f4f8", "card": "#ffffff", "fg": "#101828", "muted": "#475467", "title": "#102a4c", "input": "#ffffff", "disabled_input": "#e4e7ec", "border": "#667085", "accent": "#0b4f8a", "accent_active": "#083b68", "selection": "#c8e1f3"}
         p = self.palette
-        font_size = lambda points: max(9, int(round(points * self.text_zoom)))
+        # 100% is deliberately 80% of the original default text size.
+        font_size = lambda points: max(9, int(round(points * 0.8 * self.text_zoom)))
         self.configure(bg=p["bg"])
         if hasattr(self, "scroll_canvas"):
             self.scroll_canvas.configure(bg=p["bg"])
@@ -4492,7 +4495,7 @@ class App(tk.Tk):
 
     @staticmethod
     def _clamp_text_zoom(value):
-        return min(1.6, max(0.8, round(float(value), 2)))
+        return min(1.5, max(0.75, round(float(value), 2)))
 
     def _change_text_zoom(self, amount):
         self.text_zoom = self._clamp_text_zoom(self.text_zoom + amount)
@@ -4575,8 +4578,8 @@ class App(tk.Tk):
         ttk.Label(zoom_controls, text="Text", style="TLabel").pack(side="left", padx=(0, 5))
         self.text_zoom_var = tk.StringVar(value=f"{int(round(self.text_zoom * 100))}%")
         ttk.Label(zoom_controls, textvariable=self.text_zoom_var, style="ZoomValue.TLabel", width=5, anchor="center").pack(side="left", padx=2)
-        ttk.Button(zoom_controls, text="A−", style="Zoom.TButton", command=lambda: self._change_text_zoom(-0.1)).pack(side="left", padx=2)
-        ttk.Button(zoom_controls, text="A+", style="Zoom.TButton", command=lambda: self._change_text_zoom(0.1)).pack(side="left", padx=2)
+        ttk.Button(zoom_controls, text="A−", style="Zoom.TButton", command=lambda: self._change_text_zoom(-0.05)).pack(side="left", padx=2)
+        ttk.Button(zoom_controls, text="A+", style="Zoom.TButton", command=lambda: self._change_text_zoom(0.05)).pack(side="left", padx=2)
         ttk.Label(outer, text="Read a Previous CV or stamping input transcription, prepare the stamping form, and review before submission.", style="Sub.TLabel").pack(anchor="w", pady=(2, 16))
         canvas = tk.Canvas(outer, bg=self.palette["bg"], highlightthickness=0)
         scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
