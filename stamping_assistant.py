@@ -4186,6 +4186,7 @@ class App(tk.Tk):
         self._root_resize_pending = False
         self.theme_is_dark = None
         self.theme_mode = "Auto"
+        self.text_zoom = 1.0
         self._theme_widgets_applied = False
         self.msgq: queue.Queue = queue.Queue()
         self.pdf_msgq: queue.Queue = queue.Queue()
@@ -4197,6 +4198,10 @@ class App(tk.Tk):
             self.profile = load_vault()
         except Exception as e:
             self._show_copyable_error("Profile could not be opened", f"Encrypted profile could not be read. It may belong to another Windows user.\n\n{e}")
+        try:
+            self.text_zoom = self._clamp_text_zoom(self.profile.get("text_zoom", 1.0))
+        except (TypeError, ValueError):
+            self.text_zoom = 1.0
         self.files = {"certificate": "", "authorization": "", "address_source": "", "portal_upload": ""}
         self.confirmed_application_payloads = []
         self.file_buttons = {}
@@ -4216,7 +4221,7 @@ class App(tk.Tk):
         style = ttk.Style(self)
         style.theme_use("clam")
         self._apply_theme(self._system_dark_mode())
-        style.configure("TButton", font=("Segoe UI Semibold", 14), padding=(16, 12))
+        style.configure("TButton", font=("Segoe UI Semibold", max(9, int(round(14 * self.text_zoom)))), padding=(16, 12))
 
     @staticmethod
     def _copy_text_to_clipboard(value, widget):
@@ -4395,7 +4400,7 @@ class App(tk.Tk):
             return False
 
     def _apply_theme(self, dark):
-        if self.theme_is_dark == dark and self._theme_widgets_applied:
+        if self.theme_is_dark == dark and self._theme_widgets_applied and not getattr(self, "_force_style_refresh", False):
             return
         previous = getattr(self, "palette", {"bg": "#f3f6fa", "card": "#ffffff", "muted": "#62738a"})
         self.theme_is_dark = dark
@@ -4404,6 +4409,7 @@ class App(tk.Tk):
         else:
             self.palette = {"bg": "#f1f4f8", "card": "#ffffff", "fg": "#101828", "muted": "#475467", "title": "#102a4c", "input": "#ffffff", "disabled_input": "#e4e7ec", "border": "#667085", "accent": "#0b4f8a", "accent_active": "#083b68", "selection": "#c8e1f3"}
         p = self.palette
+        font_size = lambda points: max(9, int(round(points * self.text_zoom)))
         self.configure(bg=p["bg"])
         if hasattr(self, "scroll_canvas"):
             self.scroll_canvas.configure(bg=p["bg"])
@@ -4411,28 +4417,32 @@ class App(tk.Tk):
         style.configure("TFrame", background=p["bg"])
         style.configure("Card.TFrame", background=p["card"])
         disabled_fg = "#b7c0ce" if dark else "#475467"
-        style.configure("TLabel", background=p["bg"], foreground=p["fg"], font=("Segoe UI", 15))
-        style.configure("Title.TLabel", background=p["bg"], foreground=p["title"], font=("Segoe UI Semibold", 27))
-        style.configure("Sub.TLabel", background=p["bg"], foreground=p["muted"], font=("Segoe UI", 15))
-        style.configure("Section.TLabel", background=p["card"], foreground=p["title"], font=("Segoe UI Semibold", 17))
-        style.configure("Card.TLabel", background=p["card"], foreground=p["fg"], font=("Segoe UI", 15))
-        style.configure("Muted.Card.TLabel", background=p["card"], foreground=p["muted"], font=("Segoe UI", 14))
-        style.configure("TEntry", fieldbackground=p["input"], foreground=p["fg"], bordercolor=p["border"], font=("Segoe UI", 15), padding=(7, 7))
+        style.configure("TLabel", background=p["bg"], foreground=p["fg"], font=("Segoe UI", font_size(15)))
+        style.configure("Title.TLabel", background=p["bg"], foreground=p["title"], font=("Segoe UI Semibold", font_size(27)))
+        style.configure("Sub.TLabel", background=p["bg"], foreground=p["muted"], font=("Segoe UI", font_size(15)))
+        style.configure("Section.TLabel", background=p["card"], foreground=p["title"], font=("Segoe UI Semibold", font_size(17)))
+        style.configure("Card.TLabel", background=p["card"], foreground=p["fg"], font=("Segoe UI", font_size(15)))
+        style.configure("Muted.Card.TLabel", background=p["card"], foreground=p["muted"], font=("Segoe UI", font_size(14)))
+        style.configure("ZoomValue.TLabel", background=p["bg"], foreground=p["fg"], font=("Segoe UI Semibold", font_size(12)))
+        style.configure("TEntry", fieldbackground=p["input"], foreground=p["fg"], bordercolor=p["border"], font=("Segoe UI", font_size(15)), padding=(7, 7))
         style.map("TEntry", fieldbackground=[("disabled", p["disabled_input"])], foreground=[("disabled", disabled_fg)])
-        style.configure("TCombobox", fieldbackground=p["input"], background=p["card"], foreground=p["fg"], arrowcolor=p["fg"], font=("Segoe UI", 15), padding=(7, 7))
+        style.configure("TCombobox", fieldbackground=p["input"], background=p["card"], foreground=p["fg"], arrowcolor=p["fg"], font=("Segoe UI", font_size(15)), padding=(7, 7))
         style.map("TCombobox", fieldbackground=[("disabled", p["disabled_input"]), ("readonly", p["input"])], foreground=[("disabled", disabled_fg), ("readonly", p["fg"])], selectbackground=[("readonly", p["selection"])], selectforeground=[("readonly", p["fg"])])
-        style.configure("TCheckbutton", background=p["card"], foreground=p["fg"], font=("Segoe UI", 15), padding=5)
+        style.configure("TCheckbutton", background=p["card"], foreground=p["fg"], font=("Segoe UI", font_size(15)), padding=5)
         style.map("TCheckbutton", background=[("active", p["card"])], foreground=[("disabled", p["muted"])])
-        style.configure("TButton", background=p["card"], foreground=p["fg"], font=("Segoe UI Semibold", 14), padding=(16, 12))
+        style.configure("TButton", background=p["card"], foreground=p["fg"], font=("Segoe UI Semibold", font_size(14)), padding=(16, 12))
         style.map("TButton", background=[("active", p["border"]), ("disabled", p["bg"])], foreground=[("disabled", disabled_fg)])
-        style.configure("Primary.TButton", background=p["accent"], foreground="white", font=("Segoe UI Semibold", 14), padding=(16, 12))
+        style.configure("Primary.TButton", background=p["accent"], foreground="white", font=("Segoe UI Semibold", font_size(14)), padding=(16, 12))
+        style.configure("Zoom.TButton", background=p["card"], foreground=p["fg"], font=("Segoe UI Semibold", font_size(13)), padding=(5, 2))
+        style.map("Zoom.TButton", background=[("active", p["border"])])
         style.map("Primary.TButton", background=[("active", p["accent_active"])])
         style.configure("Vertical.TScrollbar", background=p["card"], troughcolor=p["bg"], arrowcolor=p["fg"])
         self.option_add("*TCombobox*Listbox.background", p["input"])
         self.option_add("*TCombobox*Listbox.foreground", p["fg"])
         self.option_add("*TCombobox*Listbox.selectBackground", p["selection"])
         self.option_add("*TCombobox*Listbox.selectForeground", p["fg"])
-        self.option_add("*TCombobox*Listbox.font", ("Segoe UI", 15))
+        self.option_add("*TCombobox*Listbox.font", ("Segoe UI", font_size(15)))
+        self._force_style_refresh = False
         for widget in self.winfo_children():
             self._retheme_widgets(widget, previous)
 
@@ -4479,6 +4489,24 @@ class App(tk.Tk):
         mode = self.theme_mode_var.get().strip()
         self.theme_mode = mode if mode in {"Auto", "Light", "Dark"} else "Auto"
         self._apply_theme(self._system_dark_mode() if self.theme_mode == "Auto" else self.theme_mode == "Dark")
+
+    @staticmethod
+    def _clamp_text_zoom(value):
+        return min(1.6, max(0.8, round(float(value), 2)))
+
+    def _change_text_zoom(self, amount):
+        self.text_zoom = self._clamp_text_zoom(self.text_zoom + amount)
+        if hasattr(self, "text_zoom_var"):
+            self.text_zoom_var.set(f"{int(round(self.text_zoom * 100))}%")
+        self._force_style_refresh = True
+        self._apply_theme(self.theme_is_dark if self.theme_is_dark is not None else self._system_dark_mode())
+        self.profile["text_zoom"] = self.text_zoom
+        try:
+            save_vault(self.profile)
+        except Exception as exc:
+            self.status.set(f"Text size changed to {int(round(self.text_zoom * 100))}%; could not save the preference: {exc}")
+        else:
+            self.status.set(f"Text size set to {int(round(self.text_zoom * 100))}%. Use A− or A+ to adjust it.")
 
     def _mousewheel(self, event):
         widget = self.winfo_containing(event.x_root, event.y_root)
@@ -4542,6 +4570,13 @@ class App(tk.Tk):
         self.theme_selector = ttk.Combobox(header, textvariable=self.theme_mode_var, values=("Auto", "Light", "Dark"), state="readonly", width=10)
         self.theme_selector.pack(side="right")
         self.theme_selector.bind("<<ComboboxSelected>>", self._on_theme_selected)
+        zoom_controls = ttk.Frame(header)
+        zoom_controls.pack(side="right", padx=(12, 0))
+        ttk.Label(zoom_controls, text="Text", style="TLabel").pack(side="left", padx=(0, 5))
+        self.text_zoom_var = tk.StringVar(value=f"{int(round(self.text_zoom * 100))}%")
+        ttk.Label(zoom_controls, textvariable=self.text_zoom_var, style="ZoomValue.TLabel", width=5, anchor="center").pack(side="left", padx=2)
+        ttk.Button(zoom_controls, text="A−", style="Zoom.TButton", command=lambda: self._change_text_zoom(-0.1)).pack(side="left", padx=2)
+        ttk.Button(zoom_controls, text="A+", style="Zoom.TButton", command=lambda: self._change_text_zoom(0.1)).pack(side="left", padx=2)
         ttk.Label(outer, text="Read a Previous CV or stamping input transcription, prepare the stamping form, and review before submission.", style="Sub.TLabel").pack(anchor="w", pady=(2, 16))
         canvas = tk.Canvas(outer, bg=self.palette["bg"], highlightthickness=0)
         scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
