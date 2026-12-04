@@ -7,7 +7,7 @@ rem Machine data may come from a stamping transcription; portal upload can use a
 rem Confirm draft is ready snapshots the edited fields and machine CV references for filling.
 rem Portal retry detects the final Submit/Edit page after manual navigation.
 rem Both themes use larger fonts and stronger text contrast for visibility.
-rem A- / A+ in the app header adjusts text size without resizing the window.
+rem A- / A+ adjusts text from 75% to 150%; 100% is 80% of the former default.
 setlocal
 cd /d "%~dp0"
 if exist "%~dp0dist\TN_Stamping_Assistant_v69.exe" (
