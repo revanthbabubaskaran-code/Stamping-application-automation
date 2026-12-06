@@ -11,6 +11,7 @@ rem Page two shows row/field progress, waits for delayed portal rows, and speeds
 rem Login reloads refill saved credentials when the new form appears; CAPTCHA stays manual.
 rem The same signed-in portal session is recognized on payment confirmation return.
 rem Page two waits and rescans the live machine table, then confirms each row before moving on.
+rem PDF license numbers are separated from appended validity dates.
 rem A- / A+ adjusts text from 75% to 150%; 100% is 80% of the former default.
 setlocal
 cd /d "%~dp0"
@@ -26,6 +27,7 @@ echo The stamping executable was not found.
 echo Run build.ps1 first, or place this launcher beside TN_Stamping_Assistant_v69.exe.
 pause
 exit /b 1
+
 
 
 
