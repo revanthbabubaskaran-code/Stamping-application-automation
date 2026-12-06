@@ -9,7 +9,7 @@ A local Windows desktop helper for preparing Tamil Nadu Legal Metrology weighing
 - Extracts the first-page CV number/date, each page's CV number and application number, machine details, address, stamping mode, and additional fee indicator.
 - Groups identical instrument types for the portal item list while keeping per-machine denomination, capacities, class, make, model, machine number, and CV reference for the later machine-detail page.
 - Saves portal credentials and each account's PAN details/image in the Windows DPAPI-encrypted profile for the current Windows account.
-- Opens bundled Chromium maximized and uses the live window size as the viewport, so the portal reflows when you maximize or restore the browser. It fills the selected saved login and waits for you to complete CAPTCHA before continuing through the application. If you advance a portal page manually, retry resumes at the detected page; the final review is recognized by its Submit/Edit controls even when its heading text changes. A single machine's final review can use the visible machine number in the page summary even when the portal renders its row outside a table or omits the one-choice CV selector.
+- Opens bundled Chromium maximized and uses the live window size as the viewport, so the portal reflows when you maximize or restore the browser. It fills the selected saved login and waits for you to complete CAPTCHA before continuing through the application. If a rejected CAPTCHA reloads the login page, the app refills the saved email and password and waits for a fresh manual CAPTCHA entry. If you advance a portal page manually, retry resumes at the detected page; the final review is recognized by its Submit/Edit controls even when its heading text changes. A single machine's final review can use the visible machine number in the page summary even when the portal renders its row outside a table or omits the one-choice CV selector.
 - Keeps `dist\address_comparison\location_options.json` as a local comparison cache. Each address dropdown snapshot includes its parent selections and the portal's option labels/IDs; repeated Town/Village labels remain separate. The file fills as the app visits live dropdown branches, while active portal choices remain authoritative.
 - Uploads the selected Previous CV and owner authorisation letter, plus the PAN image from the selected account.
 - Verifies the final review rows and total quantity, uses the portal Edit control once to refill machine details if a row is inconsistent, then submits a verified application to reach the payment step. Payment remains manual.
@@ -65,6 +65,7 @@ The main window opens at a screen-aware size. Its content expands to the availab
 - Portal field labels and layout can change. The app reports unmatched fields and required values; verify the portal pages and uploaded documents before submitting.
 - CAPTCHA completion, final submission confirmation, any legal declaration that the portal requires, and payment remain user-controlled.
 - The encrypted profile is bound to the current Windows account on this PC. If Windows profile access is lost, saved values cannot be decrypted. To remove it, delete `%LOCALAPPDATA%\TNStampingAssistant\profile.vault`, or the app's `.TNStampingAssistant\profile.vault` fallback folder.
+
 
 
 
