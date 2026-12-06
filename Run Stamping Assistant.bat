@@ -7,7 +7,7 @@ rem Machine data may come from a stamping transcription; portal upload can use a
 rem Confirm draft is ready snapshots the edited fields and machine CV references for filling.
 rem Portal retry detects the final Submit/Edit page after manual navigation.
 rem Both themes use larger fonts and stronger text contrast for visibility.
-rem Page two shows row and field progress; slow field actions are bounded to 3 seconds.
+rem Page two shows row/field progress, waits for delayed portal rows, and speeds up text entry.
 rem A- / A+ adjusts text from 75% to 150%; 100% is 80% of the former default.
 setlocal
 cd /d "%~dp0"
@@ -23,5 +23,6 @@ echo The stamping executable was not found.
 echo Run build.ps1 first, or place this launcher beside TN_Stamping_Assistant_v69.exe.
 pause
 exit /b 1
+
 
 
