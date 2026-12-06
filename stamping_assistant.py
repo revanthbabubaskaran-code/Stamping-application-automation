@@ -1580,15 +1580,25 @@ class PortalWorker(threading.Thread):
             final_review_text = self._norm(self.page.locator("body").inner_text(timeout=3000))
         except Exception:
             final_review_text = ""
+
+        def review_token_matches(text, value):
+            # Some portal layouts wrap long identifiers at arbitrary spaces
+            # (including a numeric machine number) inside a table cell. Match
+            # the whole identifier while permitting those visual line breaks.
+            token = re.sub(r"[^a-z0-9]", "", self._norm(str(value or "")))
+            if not token:
+                return False
+            pattern = r"(?<![a-z0-9])" + r"\s*".join(map(re.escape, token)) + r"(?![a-z0-9])"
+            return re.search(pattern, text or "") is not None
+
         for index, machine in enumerate(machines, 1):
             cv_number = str(machine.get("Previous CV number", "")).strip()
             if not cv_number:
                 continue
             machine_number = str(machine.get("Machine number", "")).strip()
-            cv_norm = self._norm(cv_number)
-            machine_norm = self._norm(machine_number)
             matched_row = next((row for row in normalized_rows
-                                if cv_norm in row and (not machine_norm or machine_norm in row)), None)
+                                if review_token_matches(row, cv_number)
+                                and (not machine_number or review_token_matches(row, machine_number))), None)
             if matched_row is None and len(machines) == 1:
                 # A single machine has one possible CV, so the portal may not
                 # expose a selectable CV value in the machine row/review.
@@ -1598,8 +1608,8 @@ class PortalWorker(threading.Thread):
                 # validate its other captured values against the same visible
                 # review content.
                 matched_row = next((row for row in normalized_rows
-                                    if machine_norm and machine_norm in row), None)
-                if matched_row is None and machine_norm and machine_norm in final_review_text:
+                                    if review_token_matches(row, machine_number)), None)
+                if matched_row is None and review_token_matches(final_review_text, machine_number):
                     matched_row = final_review_text
             if matched_row is None:
                 if len(machines) == 1:
@@ -2951,10 +2961,10 @@ class PortalWorker(threading.Thread):
         except Exception:
             return "unavailable"
 
-    def _fill_control(self, control, value):
+    def _fill_control(self, control, value, timeout=3000):
         tag, kind = control.evaluate("el => [el.tagName.toLowerCase(), (el.getAttribute('type') || '').toLowerCase()]")
         if tag == "select":
-            return self._select_best(control, value)
+            return self._select_best(control, value, timeout=timeout)
         if kind in {"radio", "checkbox"}:
             name = control.get_attribute("name")
             candidates = self.page.locator(f"input[name='{name}']") if name else control.locator("xpath=..").locator("input[type=radio],input[type=checkbox]")
@@ -2965,7 +2975,7 @@ class PortalWorker(threading.Thread):
                     label_text = candidate.evaluate("el => [...(el.labels || [])].map(x => x.innerText).join(' ')")
                     option = " ".join(filter(None, [label_text, candidate.get_attribute("value"), candidate.get_attribute("aria-label")]))
                     if target in self._norm(option) or self._norm(option) in target:
-                        candidate.check()
+                        candidate.check(timeout=timeout)
                         return True
                 except Exception:
                     continue
@@ -2975,7 +2985,7 @@ class PortalWorker(threading.Thread):
             if date_match:
                 day, month, year = date_match.groups()
                 value = f"{year}-{int(month):02d}-{int(day):02d}"
-        control.fill(value)
+        control.fill(value, timeout=timeout)
         # Some portal fields trigger dependent values (notably certificate
         # dates) on change/blur rather than on the programmatic fill alone.
         control.dispatch_event("input")
@@ -3728,6 +3738,10 @@ class PortalWorker(threading.Thread):
                 if not value or not controls.count():
                     continue
                 try:
+                    self.messages.put((
+                        "progress",
+                        f"Filling machine details {machine_index + 1}/{len(machines)}: {field}",
+                    ))
                     if field == "Previous CV number":
                         if len(machines) == 1:
                             continue
@@ -3741,8 +3755,10 @@ class PortalWorker(threading.Thread):
                         skipped.append(
                             f"Machine {machine_index + 1} Previous CV dropdown did not select {value}"
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    skipped.append(
+                        f"Machine {machine_index + 1} {field} could not be filled: {exc}"
+                    )
             return found
 
         cursor = 0
@@ -3750,12 +3766,20 @@ class PortalWorker(threading.Thread):
             table, headers, data_rows = tables[0]
             for row_idx, row_locator in enumerate(data_rows[:len(flat_rows)]):
                 source_index = flat_row_indices.get(id(flat_rows[row_idx]), row_idx)
+                self.messages.put((
+                    "progress",
+                    f"Filling machine details: {row_idx + 1}/{len(flat_rows)}",
+                ))
                 found = fill_row(row_locator, headers, flat_rows[row_idx], source_index)
                 for key in pattern_map:
                     if key == "Previous CV number" and len(machines) == 1:
                         continue
                     if flat_rows[row_idx].get(key) and key not in found:
                         skipped.append(f"Machine {row_idx + 1} {key}")
+                self.messages.put((
+                    "progress",
+                    f"Machine details filled: {row_idx + 1}/{len(flat_rows)}",
+                ))
             if len(data_rows) < len(flat_rows):
                 skipped.append(f"Machine detail table has {len(data_rows)} row(s); needs {len(flat_rows)}")
             return
@@ -3765,12 +3789,20 @@ class PortalWorker(threading.Thread):
             for row_idx, row_locator in enumerate(data_rows[:len(group_rows)]):
                 machine = group_rows[row_idx]
                 global_index = flat_row_indices.get(id(machine), cursor + row_idx)
+                self.messages.put((
+                    "progress",
+                    f"Filling machine details: {global_index + 1}/{len(machines)}",
+                ))
                 found = fill_row(row_locator, headers, machine, global_index)
                 for key in pattern_map:
                     if key == "Previous CV number" and len(machines) == 1:
                         continue
                     if machine.get(key) and key not in found:
                         skipped.append(f"Machine {global_index + 1} {key}")
+                self.messages.put((
+                    "progress",
+                    f"Machine details filled: {global_index + 1}/{len(machines)}",
+                ))
             cursor += 1
 
     def _select_previous_cv_option(self, control, certificate_number, timeout=5):
@@ -3924,7 +3956,7 @@ class PortalWorker(threading.Thread):
         except ValueError:
             return None
 
-    def _select_best(self, locator, target: str) -> bool:
+    def _select_best(self, locator, target: str, timeout=3000) -> bool:
         """Select a matching visible option; leave the current choice untouched on ambiguity."""
         if not target:
             return False
@@ -3942,17 +3974,17 @@ class PortalWorker(threading.Thread):
         norm = self._norm(target)
         exact = [o for o in options if self._norm(o[0]) == norm]
         if len(exact) == 1:
-            return self._choose_select_option(locator, exact[0][1])
+            return self._choose_select_option(locator, exact[0][1], timeout=timeout)
         partial = [o for o in options if norm in self._norm(o[0]) or self._norm(o[0]) in norm]
         if len(partial) == 1:
-            return self._choose_select_option(locator, partial[0][1])
+            return self._choose_select_option(locator, partial[0][1], timeout=timeout)
         scored = sorted(((SequenceMatcher(None, norm, self._norm(label)).ratio(), label, value) for label, value in options), reverse=True)
         if scored and scored[0][0] >= 0.62 and (len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.08):
-            return self._choose_select_option(locator, scored[0][2])
+            return self._choose_select_option(locator, scored[0][2], timeout=timeout)
         return False
 
     @staticmethod
-    def _choose_select_option(locator, value) -> bool:
+    def _choose_select_option(locator, value, timeout=3000) -> bool:
         """Open a native dropdown, choose its option, and confirm it persisted."""
         try:
             if not locator.is_visible() or not locator.is_enabled():
@@ -3966,8 +3998,8 @@ class PortalWorker(threading.Thread):
             # The portal attaches dependent-list refresh handlers to mouse
             # interaction. Open the control before selecting and verify the
             # value instead of assuming the change event was accepted.
-            locator.click(timeout=2500)
-            locator.select_option(value=value, timeout=5000)
+            locator.click(timeout=timeout)
+            locator.select_option(value=value, timeout=timeout)
             return str(locator.input_value()).strip() == str(value).strip()
         except Exception:
             return False
