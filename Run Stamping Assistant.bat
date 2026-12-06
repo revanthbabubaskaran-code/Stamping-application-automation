@@ -10,6 +10,7 @@ rem Both themes use larger fonts and stronger text contrast for visibility.
 rem Page two shows row/field progress, waits for delayed portal rows, and speeds up text entry.
 rem Login reloads refill saved credentials when the new form appears; CAPTCHA stays manual.
 rem The same signed-in portal session is recognized on payment confirmation return.
+rem The sign-in dropdown restores the last account used for portal work.
 rem New application navigation pauses safely if a redirect to SBI payment is active.
 rem Page two waits and rescans the live machine table, then confirms each row before moving on.
 rem PDF license numbers are separated from appended validity dates.
