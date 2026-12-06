@@ -579,6 +579,8 @@ class PortalWorker(threading.Thread):
         self.workflow_step = 0
         self.waiting_for_login = False
         self.login_attempt_at = 0.0
+        self.login_credentials = {}
+        self.login_document_identity = ""
         self.last_captcha_value = ""
         self.captcha_candidate_value = ""
         self.captcha_candidate_since = 0.0
@@ -633,6 +635,7 @@ class PortalWorker(threading.Thread):
                                 self.login_attempt_at = 0.0
                                 self.messages.put(("login_ok", "Portal sign-in succeeded. Continue with Fill now / retry when the PDF draft is ready."))
                             else:
+                                self._refill_login_if_reloaded()
                                 self._submit_login_after_captcha()
                                 self._report_login_failure_if_due()
                         except Exception as exc:
@@ -643,6 +646,7 @@ class PortalWorker(threading.Thread):
                         try:
                             self._restore_active_portal_page()
                             if not self._logged_in():
+                                self._refill_login_if_reloaded()
                                 self._submit_login_after_captcha()
                                 self._report_login_failure_if_due()
                                 continue
@@ -957,6 +961,10 @@ class PortalWorker(threading.Thread):
     def _fill_login(self, data):
         if not data.get("username") or not data.get("password"):
             raise RuntimeError("Select a saved sign-in before opening the portal.")
+        self.login_credentials = {
+            "username": str(data["username"]),
+            "password": str(data["password"]),
+        }
         deadline = time.monotonic() + 30
         user, password = None, None
         while time.monotonic() < deadline:
@@ -970,9 +978,30 @@ class PortalWorker(threading.Thread):
         password.fill(data["password"])
         if user.input_value() != data["username"] or password.input_value() != data["password"]:
             raise RuntimeError("The portal did not accept the saved sign-in values in its login fields.")
+        self.login_document_identity = self._login_document_token()
+        self.login_attempt_at = 0.0
         self.last_captcha_value = ""
         self.captcha_candidate_value = ""
         self.captcha_candidate_since = 0.0
+
+    def _login_document_token(self):
+        """Identify a login document across portal reloads without reading form secrets."""
+        try:
+            return str(self.page.evaluate("() => `${location.href}|${performance.timeOrigin}`"))
+        except Exception:
+            return ""
+
+    def _refill_login_if_reloaded(self):
+        """Re-enter stored credentials after a rejected CAPTCHA reloads login."""
+        if not self.login_credentials or not self._is_login_page():
+            return False
+        identity = self._login_document_token()
+        if not identity or identity == self.login_document_identity:
+            return False
+        self.messages.put(("progress", "Login page reloaded; restoring saved credentials. Enter the CAPTCHA again."))
+        self._fill_login(self.login_credentials)
+        self.messages.put(("status", "Saved email and password were restored after the login reload. Complete the CAPTCHA and click Login."))
+        return True
 
     def _captcha_value(self):
         for frame in self.page.frames:
