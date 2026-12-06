@@ -578,6 +578,7 @@ class PortalWorker(threading.Thread):
         self.final_edit_retry_used = False
         self.workflow_step = 0
         self.waiting_for_login = False
+        self.session_authenticated = False
         self.login_attempt_at = 0.0
         self.login_credentials = {}
         self.login_document_identity = ""
@@ -1141,16 +1142,37 @@ class PortalWorker(threading.Thread):
         page = self.page
         if page is None or page.is_closed():
             return False
-        if page.locator('input[type="password"]:visible').count():
+        current_url = (page.url or "").lower()
+        if (page.locator('input[type="password"]:visible').count()
+                or re.search(r"/login(?:[/?#]|$)", current_url, re.I)):
             return False
         for pattern in (r"log\s*out", r"dashboard", r"inbox"):
             if page.get_by_text(re.compile(pattern, re.I)).count():
+                self.session_authenticated = True
                 return True
         if page.get_by_text(re.compile(r"THE LEGAL METROLOGY ACT", re.I)).count():
+            self.session_authenticated = True
             return True
-        current_url = (page.url or "").lower()
         if "/services/stamping-labours/" in current_url and not re.search(r"/login(?:[/?#]|$)", current_url):
+            self.session_authenticated = True
             return True
+        # After payment the portal can return to a confirmation route that
+        # lacks its usual dashboard navigation labels. Preserve the known
+        # authenticated state within this same worker/browser context, but
+        # only on the Labour Department host and never on its login route.
+        if (self.session_authenticated
+                and re.match(r"^https?://(?:www\.)?labour\.tn\.gov\.in(?:/|$)", current_url)):
+            return True
+        # Support reattaching to the same browser when the assistant itself
+        # was reopened on the post-payment confirmation page.
+        if re.match(r"^https?://(?:www\.)?labour\.tn\.gov\.in(?:/|$)", current_url):
+            try:
+                body = self._norm(page.locator("body").inner_text(timeout=1000))
+            except Exception:
+                body = ""
+            if re.search(r"application.{0,50}(?:submitted|success|confirm)|payment.{0,40}(?:successful|completed)|transaction.{0,40}successful|stamping confirmation", body):
+                self.session_authenticated = True
+                return True
         return False
 
     def _is_login_page(self) -> bool:
