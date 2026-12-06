@@ -1213,7 +1213,25 @@ class PortalWorker(threading.Thread):
         if force_new:
             # Keep the signed-in browser context and its cookies, but start a
             # clean New Stamping form from the service landing page.
-            page.goto(STAMPING_LIST_URL, wait_until="commit", timeout=30000)
+            if self._is_payment_gateway_page(page):
+                raise RuntimeError(
+                    "The active tab is on the SBI payment gateway. It was left untouched. "
+                    "Finish or leave the payment page and return to the Labour Department confirmation page before starting another application."
+                )
+            try:
+                page.goto(STAMPING_LIST_URL, wait_until="commit", timeout=30000)
+            except Exception as exc:
+                # A payment submission can redirect the portal tab to SBI
+                # while a queued/new-application navigation is starting. Do
+                # not retry or navigate over that transaction redirect.
+                details = f"{page.url or ''} {exc}".lower()
+                if self._looks_like_payment_gateway(details):
+                    raise RuntimeError(
+                        "The portal redirected this tab to the SBI payment gateway while a new application was opening. "
+                        "No further navigation was attempted; the payment page was left open. "
+                        "Finish or leave payment, return to the Labour Department confirmation page, then retry."
+                    ) from exc
+                raise
             try:
                 page.get_by_text(re.compile(r"The Legal Metrology Act,\s*2009.*Verification and Stamping", re.I)).first.wait_for(state="visible", timeout=15000)
             except Exception:
@@ -1245,6 +1263,20 @@ class PortalWorker(threading.Thread):
                 page.locator("#Stamping").wait_for(state="attached", timeout=10000)
             except Exception as exc:
                 raise RuntimeError(f"Could not reach the New Stamping form: {exc}") from exc
+
+    @staticmethod
+    def _looks_like_payment_gateway(value):
+        return bool(re.search(
+            r"merchant\.onlinesbi\.sbi|onlinesbi\.sbi/merchant|/merchant/redirect\.htm|payment[-_ ]?gateway",
+            str(value or ""), re.I,
+        ))
+
+    @classmethod
+    def _is_payment_gateway_page(cls, page):
+        try:
+            return cls._looks_like_payment_gateway(page.url)
+        except Exception:
+            return False
 
     def _open_queued_application(self, index):
         """Open one part in a fresh tab inside the already signed-in context."""
@@ -5892,4 +5924,3 @@ class App(tk.Tk):
 
 if __name__ == "__main__":
     App().mainloop()
-
