@@ -5416,7 +5416,10 @@ class App(tk.Tk):
         for key in ("username", "password", "account_label", "pan_name", "pan_number", "pan_date", "pan_image_b64", "pan_image_name"):
             self.profile.pop(key, None)
         self.profile["portal_accounts"] = self.accounts
-        self._refresh_accounts(0 if self.accounts else None)
+        last_username = str(self.profile.get("last_portal_username", "")).strip().casefold()
+        last_index = next((index for index, account in enumerate(self.accounts)
+                           if str(account.get("username", "")).strip().casefold() == last_username), None)
+        self._refresh_accounts(last_index if last_index is not None else (0 if self.accounts else None))
         self.business_var.set(self.profile.get("applicant_business_name", ""))
         self.contact_var.set(self.profile.get("applicant_contact_name", ""))
         self.mobile_var.set(self.profile.get("applicant_mobile", ""))
@@ -5429,6 +5432,24 @@ class App(tk.Tk):
 
     def _account_label(self, account):
         return account.get("username", "")
+
+    def _remember_selected_account(self):
+        """Persist the account used for portal work so it is restored next launch."""
+        index = self.account_combo.current()
+        if index < 0 or index >= len(getattr(self, "accounts", [])):
+            return
+        username = str(self.accounts[index].get("username", "")).strip()
+        if not username or username.casefold() == str(self.profile.get("last_portal_username", "")).strip().casefold():
+            return
+        self.profile["last_portal_username"] = username
+        try:
+            save_vault(self.profile)
+        except Exception as exc:
+            # A profile persistence problem should not block the current
+            # application, but report it visibly so the account choice is not
+            # mistaken for a saved startup preference.
+            if hasattr(self, "status"):
+                self.status.set(f"Could not save the last-used account preference: {exc}")
 
     def _refresh_accounts(self, select_index=None):
         self.account_combo["values"] = [self._account_label(account) for account in getattr(self, "accounts", [])]
@@ -5620,6 +5641,7 @@ class App(tk.Tk):
         if not self.user_var.get() or not self.pass_var.get():
             messagebox.showerror("Sign-in needed", "Choose an email from the dropdown or add an account.")
             return
+        self._remember_selected_account()
         self._ensure_worker()
         has_draft = bool(self.machine_rows and self.files.get("certificate"))
         if has_draft and not self._validate_draft_confirmation():
@@ -5639,6 +5661,7 @@ class App(tk.Tk):
         if not self.user_var.get() or not self.pass_var.get():
             messagebox.showerror("Sign-in needed", "Choose an email from the dropdown or add an account.")
             return
+        self._remember_selected_account()
         if not self.files.get("certificate") or not self.machine_rows:
             messagebox.showerror("PDF draft required", "Choose the previous CV PDF and select Read PDF and fill draft first.")
             return
@@ -5659,6 +5682,7 @@ class App(tk.Tk):
         if not self.user_var.get() or not self.pass_var.get():
             messagebox.showerror("Sign-in details needed", "Choose an email from the saved account dropdown first.")
             return
+        self._remember_selected_account()
         if not self.files.get("certificate") or not self.machine_rows:
             messagebox.showerror("PDF draft required", "Choose the Previous CV PDF and select Read PDF and fill draft first.")
             return
@@ -5684,6 +5708,7 @@ class App(tk.Tk):
         if not self.user_var.get() or not self.pass_var.get():
             messagebox.showerror("Sign-in details needed", "Choose an email from the saved account dropdown first.")
             return
+        self._remember_selected_account()
         if len(self.application_part_states) < 2:
             messagebox.showerror("No split parts", "Read a PDF with more than 40 machine records first.")
             return
