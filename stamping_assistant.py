@@ -1550,6 +1550,23 @@ class PortalWorker(threading.Thread):
         if self.workflow_step <= 2:
             self.messages.put(("progress", "Filling machine details on page 2"))
             self._fill_machine_detail_tables(groups, machines, report["skipped"], report["filled"])
+            filled_machine_fields = set(report["filled"])
+            for index, machine in enumerate(machines, 1):
+                expected_fields = [
+                    ("Quantity (As Per Specification)", machine.get("Quantity", "") or "1"),
+                    ("Denomination", machine.get("Weights", "") or machine.get("Denomination", "")),
+                ]
+                if not _is_weights_item(machine.get("Instrument description", "")):
+                    expected_fields.extend((field, machine.get(field, "")) for field in (
+                        "Class", "Maximum capacity", "Minimum capacity",
+                        "Verification interval (e/d)", "Instrument make",
+                        "Instrument model", "Machine number",
+                    ))
+                for field, expected in expected_fields:
+                    if expected and f"Machine {index} {field}" not in filled_machine_fields:
+                        report["required_blank"].append(
+                            f"Machine {index} {field} was not confirmed on page 2"
+                        )
             filled_machine_cvs = {
                 item for item in report["filled"]
                 if re.fullmatch(r"Machine \d+ Previous CV number", item)
@@ -3724,6 +3741,13 @@ class PortalWorker(threading.Thread):
             page.wait_for_timeout(250)
         if table_ready:
             self.messages.put(("progress", "Machine detail table is ready; identifying its columns"))
+        # Refresh after waiting: Playwright's locator.all() returns only the
+        # elements present at the time it is called. The first table list may
+        # be empty while the portal is loading and must not be reused.
+        try:
+            table_candidates = table_selector.all()
+        except Exception:
+            table_candidates = []
         table_previews = []
         for table in table_candidates:
             try:
