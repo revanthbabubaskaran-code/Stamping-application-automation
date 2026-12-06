@@ -2961,7 +2961,7 @@ class PortalWorker(threading.Thread):
         except Exception:
             return "unavailable"
 
-    def _fill_control(self, control, value, timeout=3000):
+    def _fill_control(self, control, value, timeout=3000, fast=False):
         tag, kind = control.evaluate("el => [el.tagName.toLowerCase(), (el.getAttribute('type') || '').toLowerCase()]")
         if tag == "select":
             return self._select_best(control, value, timeout=timeout)
@@ -2985,6 +2985,20 @@ class PortalWorker(threading.Thread):
             if date_match:
                 day, month, year = date_match.groups()
                 value = f"{year}-{int(month):02d}-{int(day):02d}"
+        if fast:
+            # Machine detail pages contain many ordinary text inputs. Set
+            # these in one browser round trip, with native input/change/blur
+            # events, instead of five sequential Playwright calls per field.
+            return bool(control.evaluate("""(el, value) => {
+                if (!el || el.disabled || el.readOnly || el.getClientRects().length === 0) return false;
+                const proto = Object.getPrototypeOf(el);
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                if (setter) setter.call(el, String(value)); else el.value = String(value);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.blur();
+                return String(el.value) === String(value);
+            }""", str(value)))
         control.fill(value, timeout=timeout)
         # Some portal fields trigger dependent values (notably certificate
         # dates) on change/blur rather than on the programmatic fill alone.
@@ -3669,13 +3683,26 @@ class PortalWorker(threading.Thread):
                         add.click(no_wait_after=True)
                     except Exception:
                         break
-                    row_deadline = time.monotonic() + 5
                     updated = current_rows
-                    while time.monotonic() < row_deadline:
-                        updated = data_rows_for(table)
+                    wait_started = time.monotonic()
+                    next_wait_progress = wait_started + 2
+                    while True:
+                        try:
+                            if page.is_closed():
+                                break
+                            updated = data_rows_for(table)
+                        except Exception:
+                            break
                         if len(updated) > previous_count:
                             break
-                        page.wait_for_timeout(75)
+                        now = time.monotonic()
+                        if now >= next_wait_progress:
+                            self.messages.put((
+                                "progress",
+                                f"Waiting for portal to add machine row {previous_count + 1}/{expected} ({int(now - wait_started)}s)",
+                            ))
+                            next_wait_progress = now + 2
+                        page.wait_for_timeout(125)
                     if len(updated) <= previous_count:
                         break
                     current_rows = updated
@@ -3747,7 +3774,7 @@ class PortalWorker(threading.Thread):
                             continue
                         selected = self._select_previous_cv_option(controls.first, value)
                     else:
-                        selected = self._fill_control(controls.first, value)
+                        selected = self._fill_control(controls.first, value, fast=True)
                     if selected:
                         found.add(field)
                         filled.append(f"Machine {machine_index + 1} {field}")
