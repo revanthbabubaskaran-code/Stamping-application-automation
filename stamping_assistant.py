@@ -581,6 +581,7 @@ class PortalWorker(threading.Thread):
         self.login_attempt_at = 0.0
         self.login_credentials = {}
         self.login_document_identity = ""
+        self.login_reload_pending_identity = ""
         self.last_captcha_value = ""
         self.captcha_candidate_value = ""
         self.captcha_candidate_since = 0.0
@@ -639,8 +640,19 @@ class PortalWorker(threading.Thread):
                                 self._submit_login_after_captcha()
                                 self._report_login_failure_if_due()
                         except Exception as exc:
-                            self.waiting_for_login = False
-                            self.messages.put(("error", f"The active Chromium session could not be checked. It was left open and no replacement browser was started. {exc}"))
+                            try:
+                                page_open = self.page is not None and not self.page.is_closed()
+                            except Exception:
+                                page_open = False
+                            if page_open:
+                                # Login redirects can briefly detach the
+                                # document while the CAPTCHA response reloads.
+                                # Keep monitoring and refill when the new form
+                                # becomes available instead of abandoning it.
+                                self.messages.put(("progress", "Portal login is reloading; keeping the session open and waiting for its login form."))
+                            else:
+                                self.waiting_for_login = False
+                                self.messages.put(("error", f"The active Chromium session could not be checked. It was left open and no replacement browser was started. {exc}"))
                         continue
                     if self.pending_application is not None:
                         try:
@@ -979,6 +991,7 @@ class PortalWorker(threading.Thread):
         if user.input_value() != data["username"] or password.input_value() != data["password"]:
             raise RuntimeError("The portal did not accept the saved sign-in values in its login fields.")
         self.login_document_identity = self._login_document_token()
+        self.login_reload_pending_identity = ""
         self.login_attempt_at = 0.0
         self.last_captcha_value = ""
         self.captcha_candidate_value = ""
@@ -998,8 +1011,30 @@ class PortalWorker(threading.Thread):
         identity = self._login_document_token()
         if not identity or identity == self.login_document_identity:
             return False
-        self.messages.put(("progress", "Login page reloaded; restoring saved credentials. Enter the CAPTCHA again."))
-        self._fill_login(self.login_credentials)
+        # A portal reload often exposes its URL before the login form is ready.
+        # Keep the worker alive and retry on its next poll instead of blocking
+        # for 30 seconds and stopping the login monitor.
+        if self.login_reload_pending_identity != identity:
+            self.login_reload_pending_identity = identity
+            self.login_attempt_at = 0.0
+            self.messages.put(("progress", "Login page reloaded; waiting for its fields before restoring saved credentials."))
+        user, password = self._login_controls()
+        if user is None or password is None:
+            return False
+        try:
+            user.fill(self.login_credentials["username"], timeout=2500)
+            password.fill(self.login_credentials["password"], timeout=2500)
+            if (user.input_value() != self.login_credentials["username"]
+                    or password.input_value() != self.login_credentials["password"]):
+                return False
+        except Exception:
+            return False
+        self.login_document_identity = self._login_document_token() or identity
+        self.login_reload_pending_identity = ""
+        self.login_attempt_at = 0.0
+        self.last_captcha_value = ""
+        self.captcha_candidate_value = ""
+        self.captcha_candidate_since = 0.0
         self.messages.put(("status", "Saved email and password were restored after the login reload. Complete the CAPTCHA and click Login."))
         return True
 
@@ -3633,6 +3668,40 @@ class PortalWorker(threading.Thread):
             r"make|manufacturer|brand", r"\bmodel\b", r"machine|serial",
             r"previous\s*cv|certificate\s*(?:no|number)|cv\s*(?:no|number)",
         )
+        # Next can change the page shell before the portal's AJAX response
+        # renders the machine-detail table. Wait for that table signature
+        # rather than scanning an empty/loading page and reporting a false
+        # "could not identify columns" error.
+        self.messages.put(("progress", "Waiting for machine detail table on page 2"))
+        table_wait_started = time.monotonic()
+        next_table_progress = table_wait_started + 2
+        table_ready = False
+        while time.monotonic() - table_wait_started < 45:
+            try:
+                if page.is_closed():
+                    break
+                table_ready = page.evaluate("""() => [...document.querySelectorAll('table')].some(table => {
+                    const box = table.getBoundingClientRect();
+                    if (!box.width || !box.height) return false;
+                    const text = (table.innerText || '').toLowerCase();
+                    return /denomination|weight/.test(text)
+                        && /(class|max|machine|serial|make|model)/.test(text)
+                        && !!table.querySelector('input,select,textarea');
+                })""")
+            except Exception:
+                table_ready = False
+            if table_ready:
+                break
+            now = time.monotonic()
+            if now >= next_table_progress:
+                self.messages.put((
+                    "progress",
+                    f"Waiting for machine detail table on page 2 ({int(now - table_wait_started)}s)",
+                ))
+                next_table_progress = now + 2
+            page.wait_for_timeout(250)
+        if table_ready:
+            self.messages.put(("progress", "Machine detail table is ready; identifying its columns"))
         table_previews = []
         for table in table_candidates:
             try:
