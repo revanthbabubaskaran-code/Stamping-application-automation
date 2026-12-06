@@ -488,8 +488,23 @@ def extract_certificate(text: str, tables=None) -> dict[str, str]:
         "Repairer licence number": first(r"Licence Number\s*:\s*([^\n.]+)", text),
         "Stamping office/site": first(r"Stamping\s+at\s+(Office|Site)", text),
     }
+    # Certificates commonly append the repairer license date to the number
+    # on the same line with a slash (for example
+    # TN/SLM/LR/17-25-00499/25-01-2025). Do not treat that date as part of the
+    # license number or match the trailing digits of the license as a date.
+    licence_line = values.get("Repairer licence number", "").strip()
+    licence_date_match = re.search(
+        r"(?:/|\s)(\d{2}[-/]\d{2}[-/]\d{4})\s*$", licence_line
+    )
+    if licence_date_match:
+        values["Repairer licence number"] = licence_line[:licence_date_match.start()].rstrip(" /")
+        values["Repairer licence date"] = licence_date_match.group(1).replace("/", "-")
+    else:
+        values["Repairer licence date"] = first(
+            r"Licence Number\s*:\s*[^\n]*?(?:/|\s)(\d{2}[-/]\d{2}[-/]\d{4})\s*(?:\.|$)",
+            text,
+        ).replace("/", "-")
     values.update(_extract_address_fields(text))
-    values["Repairer licence date"] = first(r"Licence Number\s*:\s*[^\n]*?(\d{2}[-/]\d{2}[-/]\d{4})", text)
     values["Repairer business name"] = first(r"Repaired by\s+(.+?)(?:,\s*\d|\n)", text)
     values["Trader / establishment number"] = first(r"Trader\s+No\.?\s*:\s*\n\s*([^\n]+)", text)
     values.update(_extract_machine_record(text, tables))
