@@ -13,7 +13,7 @@ A local Windows desktop helper for preparing Tamil Nadu Legal Metrology weighing
 - Keeps `dist\address_comparison\location_options.json` as a local comparison cache. Each address dropdown snapshot includes its parent selections and the portal's option labels/IDs; repeated Town/Village labels remain separate. The file fills as the app visits live dropdown branches, while active portal choices remain authoritative.
 - Uploads the selected Previous CV and owner authorisation letter, plus the PAN image from the selected account.
 - Verifies the final review rows and total quantity, uses the portal Edit control once to refill machine details if a row is inconsistent, then submits a verified application to reach the payment step. Payment remains manual.
-- Lets you start another application from the **New application (keep signed-in session)** button. It returns the existing Chromium tab to the stamping services page, opens a fresh New Stamping form, and fills the newly selected/reviewed PDF without starting another browser or login session.
+- Lets you start another application from the **New application (keep signed-in session)** button. It returns the existing Chromium tab to the stamping services page, opens a fresh New Stamping form, and fills the newly selected/reviewed PDF without starting another browser or login session. The authenticated session remains recognized if the portal returns from its payment gateway to a confirmation page.
 - Splits PDFs containing more than 40 machine records into selectable application parts. Parts are balanced up to 35 machines where possible; if the greedy final remainder would be under 10, the number of parts is reduced and all machines are redistributed evenly. For example, 65 becomes 33 + 32, 100 becomes 33 + 33 + 34, and 73 becomes 37 + 36. **Start all parts (same login)** can fill them sequentially in new tabs inside one signed-in Chromium context; each final Submit still requires confirmation, and payment remains manual.
 
 ## Build the EXE
@@ -65,6 +65,7 @@ The main window opens at a screen-aware size. Its content expands to the availab
 - Portal field labels and layout can change. The app reports unmatched fields and required values; verify the portal pages and uploaded documents before submitting.
 - CAPTCHA completion, final submission confirmation, any legal declaration that the portal requires, and payment remain user-controlled.
 - The encrypted profile is bound to the current Windows account on this PC. If Windows profile access is lost, saved values cannot be decrypted. To remove it, delete `%LOCALAPPDATA%\TNStampingAssistant\profile.vault`, or the app's `.TNStampingAssistant\profile.vault` fallback folder.
+
 
 
 
