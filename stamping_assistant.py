@@ -1786,28 +1786,69 @@ class PortalWorker(threading.Thread):
 
     def _verify_final_review_cvs(self, machines, required_blank):
         """Confirm the final review table retains each machine's own CV reference."""
-        try:
-            rows = [
-                re.sub(r"\s+", " ", row.inner_text()).strip()
-                for row in self.page.locator("table tr").all()
-            ]
-        except Exception:
-            rows = []
-        normalized_rows = [self._norm(row) for row in rows]
-        try:
-            final_review_text = self._norm(self.page.locator("body").inner_text(timeout=3000))
-        except Exception:
-            final_review_text = ""
+        def read_review_rows():
+            """Read table text plus values held in controls inside review cells.
+
+            Some portal deployments render readonly inputs/selects in the final
+            review table. Playwright's inner_text() omits those values, which
+            used to make correctly filled rows look blank to this check.
+            """
+            try:
+                return self.page.locator("table tr").evaluate_all(r"""rows => rows.map(row => {
+                    const cells = Array.from(row.cells || []);
+                    const parts = cells.length ? cells : [row];
+                    return parts.map(cell => {
+                        const text = cell.innerText || cell.textContent || '';
+                        const values = Array.from(cell.querySelectorAll('input,textarea,select')).map(el => {
+                            if (el.tagName === 'SELECT') {
+                                const selected = el.selectedOptions && el.selectedOptions[0];
+                                return [el.value || '', selected ? (selected.innerText || selected.textContent || '') : ''].join(' ');
+                            }
+                            return el.value || el.getAttribute('value') || '';
+                        });
+                        return [text, ...values].join(' ');
+                    }).join(' ');
+                })""")
+            except Exception:
+                return []
+
+        def read_review_text():
+            try:
+                return self._norm(self.page.locator("body").inner_text(timeout=3000))
+            except Exception:
+                return ""
 
         def review_token_matches(text, value):
             # Some portal layouts wrap long identifiers at arbitrary spaces
             # (including a numeric machine number) inside a table cell. Match
             # the whole identifier while permitting those visual line breaks.
-            token = re.sub(r"[^a-z0-9]", "", self._norm(str(value or "")))
+            token = re.sub(r"[^a-z0-9]", "", str(value or "").lower())
             if not token:
                 return False
-            pattern = r"(?<![a-z0-9])" + r"\s*".join(map(re.escape, token)) + r"(?![a-z0-9])"
-            return re.search(pattern, text or "") is not None
+            compact_text = re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+            return token in compact_text
+
+        # The portal sometimes navigates to the review page before its table
+        # rows finish rendering. Give that page a short chance to populate CV
+        # references before deciding it is incomplete.
+        normalized_rows = []
+        final_review_text = ""
+        for attempt in range(17):
+            normalized_rows = [self._norm(row) for row in read_review_rows()]
+            final_review_text = read_review_text()
+            all_pairs_present = all(
+                not str(machine.get("Previous CV number", "")).strip()
+                or any(
+                    review_token_matches(row, machine.get("Previous CV number", ""))
+                    and (not str(machine.get("Machine number", "")).strip()
+                         or review_token_matches(row, machine.get("Machine number", "")))
+                    for row in normalized_rows
+                )
+                for machine in machines
+            )
+            if all_pairs_present or attempt == 16:
+                break
+            self.page.wait_for_timeout(250)
 
         for index, machine in enumerate(machines, 1):
             cv_number = str(machine.get("Previous CV number", "")).strip()
@@ -1853,8 +1894,7 @@ class PortalWorker(threading.Thread):
                                  if str(machine.get(key, "")).strip()), "")
                 if not expected:
                     continue
-                expected_norm = re.sub(r"[^a-z0-9]+", "", expected.lower())
-                if expected_norm and expected_norm not in re.sub(r"[^a-z0-9]+", "", matched_row):
+                if not review_token_matches(matched_row, expected):
                     required_blank.append(
                         f"Final review machine {index} did not confirm {aliases[0]}: {expected}"
                     )
@@ -6107,5 +6147,4 @@ class App(tk.Tk):
 
 if __name__ == "__main__":
     App().mainloop()
-
 
