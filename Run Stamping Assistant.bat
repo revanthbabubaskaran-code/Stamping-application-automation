@@ -19,18 +19,19 @@ rem PDF license numbers are separated from appended validity dates.
 rem A- / A+ adjusts text from 75% to 150%; 100% is 80% of the former default.
 setlocal
 cd /d "%~dp0"
-if exist "%~dp0dist\TN_Stamping_Assistant_v69.exe" (
-    start "" "%~dp0dist\TN_Stamping_Assistant_v69.exe"
+if exist "%~dp0dist\TN_Stamping_Assistant_v01.69.exe" (
+    start "" "%~dp0dist\TN_Stamping_Assistant_v01.69.exe"
     exit /b 0
 )
-if exist "%~dp0TN_Stamping_Assistant_v69.exe" (
-    start "" "%~dp0TN_Stamping_Assistant_v69.exe"
+if exist "%~dp0TN_Stamping_Assistant_v01.69.exe" (
+    start "" "%~dp0TN_Stamping_Assistant_v01.69.exe"
     exit /b 0
 )
 echo The stamping executable was not found.
-echo Run build.ps1 first, or place this launcher beside TN_Stamping_Assistant_v69.exe.
+echo Run build.ps1 first, or place this launcher beside TN_Stamping_Assistant_v01.69.exe.
 pause
 exit /b 1
+
 
 
 
