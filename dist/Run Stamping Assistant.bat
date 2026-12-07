@@ -1,0 +1,41 @@
+@echo off
+rem Keep this launcher alongside each source and executable update.
+rem The app's Clear previous application action preserves the signed-in browser.
+rem It clears the selected CV, authorization/address files, and machine draft.
+rem With Use different address selected, the address PDF supplies the applicant name too.
+rem Machine data may come from a stamping transcription; portal upload can use another PDF.
+rem Confirm draft is ready snapshots the edited fields and machine CV references for filling.
+rem Portal retry detects the final Submit/Edit page after manual navigation.
+rem Both themes use larger fonts and stronger text contrast for visibility.
+rem Page two shows row/field progress, waits for delayed portal rows, and speeds up text entry.
+rem Login reloads refill saved credentials when the new form appears; CAPTCHA stays manual.
+rem The same signed-in portal session is recognized on payment confirmation return.
+rem The sign-in dropdown restores the last account used for portal work.
+rem Errors use selectable copyable dialogs; right-click a selected document to copy its path.
+rem One Start / new application button selects login or current-session reuse.
+rem New application navigation pauses safely if a redirect to SBI payment is active.
+rem Page two waits and rescans the live machine table, then confirms each row before moving on.
+rem PDF license numbers are separated from appended validity dates.
+rem A- / A+ adjusts text from 75% to 150%; 100% is 80% of the former default.
+setlocal
+cd /d "%~dp0"
+if exist "%~dp0dist\TN_Stamping_Assistant_v01.69.exe" (
+    start "" "%~dp0dist\TN_Stamping_Assistant_v01.69.exe"
+    exit /b 0
+)
+if exist "%~dp0TN_Stamping_Assistant_v01.69.exe" (
+    start "" "%~dp0TN_Stamping_Assistant_v01.69.exe"
+    exit /b 0
+)
+echo The stamping executable was not found.
+echo Run build.ps1 first, or place this launcher beside TN_Stamping_Assistant_v01.69.exe.
+pause
+exit /b 1
+
+
+
+
+
+
+
+
