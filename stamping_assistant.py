@@ -5210,7 +5210,7 @@ class App(tk.Tk):
         if hasattr(self, "draft_confirmed"):
             self.draft_confirmed.set(False)
             if hasattr(self, "draft_confirmation_status"):
-                self.draft_confirmation_status.set("PDF draft changed; confirm it again before starting.")
+                self.draft_confirmation_status.set("Draft loaded or refreshed; review it and confirm before starting.")
         if hasattr(self, "stamping_place_var"):
             # Keep the user's explicit choice across PDF rereads, but offer the
             # certificate value as the initial choice when nothing is selected.
@@ -6107,4 +6107,5 @@ class App(tk.Tk):
 
 if __name__ == "__main__":
     App().mainloop()
+
 
