@@ -603,6 +603,7 @@ class PortalWorker(threading.Thread):
         self.captcha_candidate_since = 0.0
         self.application_queue: list[dict] = []
         self.application_queue_index = -1
+        self.portal_zoom_state = ""
 
     def _publish_fill_report(self, report):
         self.messages.put(("details", report))
@@ -635,6 +636,8 @@ class PortalWorker(threading.Thread):
                     self.page = context.new_page()
                 self.page.set_default_timeout(9000)
                 self.page.set_default_navigation_timeout(20000)
+                self._install_portal_zoom(context)
+                self._sync_portal_zoom()
             except Exception as e:
                 self.ready.set()
                 self.messages.put(("error", f"Could not reuse or initialize the bundled Chromium session. The assistant will not open a duplicate browser.\n{e}"))
@@ -954,6 +957,60 @@ class PortalWorker(threading.Thread):
                 return
             previous_url = current_url
 
+    @staticmethod
+    def _portal_zoom_script():
+        return r"""(() => {
+  const apply = () => {
+    if (!document.documentElement) return;
+    const login = /\/services\/users\/login(?:\/|$)/i.test(location.pathname);
+    const zoom = login ? "150%" : "100%";
+    if (document.documentElement.style.zoom !== zoom) document.documentElement.style.zoom = zoom;
+  };
+  const schedule = () => queueMicrotask(apply);
+  try {
+    if (document.documentElement) new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+    window.addEventListener("DOMContentLoaded", apply, { once: true });
+    window.addEventListener("pageshow", apply);
+    window.addEventListener("popstate", apply);
+    for (const method of ["pushState", "replaceState"]) {
+      const original = history[method];
+      history[method] = function(...args) { const result = original.apply(this, args); schedule(); return result; };
+    }
+    apply();
+  } catch (_) {}
+})();"""
+
+    def _install_portal_zoom(self, context=None):
+        """Scale only the login view to 150%; keep all other portal routes at 100%."""
+        try:
+            (context or self.context).add_init_script(script=self._portal_zoom_script())
+        except Exception:
+            pass
+        self._sync_portal_zoom()
+
+    def _sync_portal_zoom(self):
+        page = self.page
+        if page is None or page.is_closed():
+            return
+        try:
+            url = (page.url or "").lower()
+            login = bool(re.search(r"/services/users/login(?:[/?#]|$)", url))
+            desired = "150%" if login else "100%"
+            state = f"{page.url}|{desired}"
+            if state == self.portal_zoom_state:
+                return
+            page.evaluate(
+                """zoom => {
+                    if (document.documentElement) document.documentElement.style.zoom = zoom;
+                }""",
+                desired,
+            )
+            self.portal_zoom_state = state
+        except Exception:
+            # Navigation can replace the document between URL check and apply;
+            # the context init script handles the next document.
+            pass
+
     def send(self, cmd: str, payload=None):
         # Never block the Tk UI waiting for Chromium. Queue the first command
         # immediately; the worker consumes it once Playwright and the browser
@@ -995,6 +1052,7 @@ class PortalWorker(threading.Thread):
         return None, None
 
     def _fill_login(self, data):
+        self._sync_portal_zoom()
         if not data.get("username") or not data.get("password"):
             raise RuntimeError("Select a saved sign-in before opening the portal.")
         self.login_credentials = {
@@ -1030,6 +1088,7 @@ class PortalWorker(threading.Thread):
 
     def _refill_login_if_reloaded(self):
         """Re-enter stored credentials after a rejected CAPTCHA reloads login."""
+        self._sync_portal_zoom()
         if not self.login_credentials or not self._is_login_page():
             return False
         identity = self._login_document_token()
@@ -1165,6 +1224,7 @@ class PortalWorker(threading.Thread):
         page = self.page
         if page is None or page.is_closed():
             return False
+        self._sync_portal_zoom()
         current_url = (page.url or "").lower()
         if (page.locator('input[type="password"]:visible').count()
                 or re.search(r"/login(?:[/?#]|$)", current_url, re.I)):
