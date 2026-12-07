@@ -3929,8 +3929,72 @@ class PortalWorker(threading.Thread):
         def fill_row(row_locator, headers, machine, machine_index):
             cells = row_locator.locator("th,td").all()
             found = set()
+            # On the portal, item names and some group-level quantities span
+            # several machine rows.  A row's cellIndex then differs from the
+            # corresponding header index (the rowspan cells are omitted from
+            # later rows).  Build the actual HTML table grid for this row so
+            # each editable cell is matched to the header in its real column.
+            # This is especially important for Quantity (As Per
+            # Specification), which otherwise can be mistaken for an adjacent
+            # cell or left untouched on continuation rows.
+            try:
+                row_header_map = row_locator.evaluate("""row => {
+                    const table = row.closest('table');
+                    if (!table) return [];
+                    const rows = Array.from(table.rows);
+                    const rowIndex = rows.indexOf(row);
+                    if (rowIndex < 0) return [];
+                    const grid = [];
+                    for (let r = 0; r < rows.length; r++) {
+                        grid[r] ||= [];
+                        let column = 0;
+                        for (const cell of Array.from(rows[r].cells)) {
+                            while (grid[r][column]) column++;
+                            const colSpan = Math.max(1, cell.colSpan || 1);
+                            const rawRowSpan = Number(cell.getAttribute('rowspan') || 1);
+                            const rowSpan = rawRowSpan > 0 ? rawRowSpan : rows.length - r;
+                            for (let rr = r; rr < Math.min(rows.length, r + rowSpan); rr++) {
+                                grid[rr] ||= [];
+                                for (let cc = column; cc < column + colSpan; cc++) {
+                                    if (!grid[rr][cc]) grid[rr][cc] = cell;
+                                }
+                            }
+                            column += colSpan;
+                        }
+                    }
+                    let firstDataRow = rows.findIndex(candidate => candidate.querySelector('input,select,textarea'));
+                    if (firstDataRow < 0) firstDataRow = rowIndex;
+                    return Array.from(row.cells).map(cell => {
+                        let column = grid[rowIndex].findIndex(entry => entry === cell);
+                        if (column < 0) column = cell.cellIndex;
+                        const labels = [];
+                        for (let r = 0; r < firstDataRow; r++) {
+                            const headerCell = grid[r]?.[column];
+                            if (!headerCell) continue;
+                            const label = (headerCell.innerText || headerCell.textContent || '')
+                                .replace(/\\s+/g, ' ').trim();
+                            if (label && !labels.includes(label)) labels.push(label);
+                        }
+                        const explicit = cell.getAttribute('headers');
+                        if (explicit) {
+                            for (const id of explicit.split(/\\s+/)) {
+                                const header = table.querySelector('#' + CSS.escape(id));
+                                const label = (header?.innerText || header?.textContent || '')
+                                    .replace(/\\s+/g, ' ').trim();
+                                if (label && !labels.includes(label)) labels.push(label);
+                            }
+                        }
+                        return labels.join(' | ');
+                    });
+                }""")
+            except Exception:
+                row_header_map = []
             for col, cell in enumerate(cells):
-                header = headers[col] if col < len(headers) else ""
+                header = (
+                    row_header_map[col]
+                    if col < len(row_header_map) and row_header_map[col]
+                    else headers[col] if col < len(headers) else ""
+                )
                 field = next((name for name, pattern in pattern_map.items() if re.search(pattern, header, re.I)), None)
                 if field is None:
                     # Some responsive portal layouts keep the visible column
@@ -3972,6 +4036,14 @@ class PortalWorker(threading.Thread):
                         if len(machines) == 1:
                             continue
                         selected = self._select_previous_cv_option(controls.first, value)
+                    elif field == "Quantity (As Per Specification)":
+                        # Accept a portal-prefilled correct value, otherwise
+                        # write and verify the per-machine quantity explicitly.
+                        selected = self._field_value_matches(controls.first, value)
+                        if not selected:
+                            selected = self._fill_control(controls.first, value, fast=True)
+                        if selected:
+                            selected = self._field_value_matches(controls.first, value)
                     else:
                         selected = self._fill_control(controls.first, value, fast=True)
                     if selected:

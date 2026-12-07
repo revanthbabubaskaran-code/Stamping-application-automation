@@ -111,7 +111,66 @@ def test_online_only_model_fallback():
     print('PASS: Online-only fallback selected Online and filled both identifiers/date')
 
 
+def test_machine_quantity_columns_with_rowspans():
+    """Continuation machine rows must keep the correct per-spec quantity header."""
+    from stamping_assistant import PortalWorker
+
+    html = '''
+    <h3>Items to be verified</h3>
+    <table>
+      <thead><tr>
+        <th>Items</th><th>Total Quantity</th><th>Quantity (As Per Specification)</th>
+        <th>Denomination</th><th>Class</th><th>Max</th><th>Min</th><th>e/d</th>
+        <th>Make</th><th>Model</th><th>Machine No.</th><th>Previous CV No.</th>
+      </tr></thead>
+      <tbody>
+        <tr>
+          <td rowspan="2">Non-Automatic Weighing Instruments – Electronic Class III and IIII</td>
+          <td rowspan="2"><input value="2" readonly></td>
+          <td><input id="spec1"></td>
+          <td><select><option value="">Select</option><option value="200kg">200 kg.</option></select></td>
+          <td><select><option value="">Select</option><option value="III">III</option></select></td>
+          <td><input></td><td><input></td><td><input></td><td><input></td><td><input></td><td><input></td>
+          <td><select><option value="">Select</option><option value="CV-1">CV-1</option><option value="CV-2">CV-2</option></select></td>
+        </tr>
+        <tr>
+          <td><input id="spec2"></td>
+          <td><select><option value="">Select</option><option value="30kg">30 kg.</option></select></td>
+          <td><select><option value="">Select</option><option value="III">III</option></select></td>
+          <td><input></td><td><input></td><td><input></td><td><input></td><td><input></td><td><input></td>
+          <td><select><option value="">Select</option><option value="CV-1">CV-1</option><option value="CV-2">CV-2</option></select></td>
+        </tr>
+      </tbody>
+    </table>'''
+    machines = [
+        {'Instrument description': 'Non-Automatic Weighing Instruments - Electronic Class III and IIII',
+         'Quantity': '1', 'Denomination': '200 kg.', 'Class': 'III', 'Maximum capacity': '100/200kg',
+         'Minimum capacity': '200g', 'Verification interval (e/d)': '10/20g', 'Instrument make': 'Opal',
+         'Instrument model': 'WEP', 'Machine number': '1501085', 'Previous CV number': 'CV-1'},
+        {'Instrument description': 'Non-Automatic Weighing Instruments - Electronic Class III and IIII',
+         'Quantity': '1', 'Denomination': '30 kg.', 'Class': 'III', 'Maximum capacity': '15/30kg',
+         'Minimum capacity': '40g', 'Verification interval (e/d)': '2/5g', 'Instrument make': 'Opal',
+         'Instrument model': 'WEP', 'Machine number': '1501026', 'Previous CV number': 'CV-2'},
+    ]
+    groups = [{'description': machines[0]['Instrument description'], 'machines': machines}]
+    with sync_playwright() as pw:
+        chrome = next((ROOT / '.pw-browsers').glob('chromium-*/chrome-win64/chrome.exe'))
+        browser = pw.chromium.launch(executable_path=str(chrome), headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+        worker = PortalWorker(queue.Queue())
+        worker.page = page
+        skipped, filled = [], []
+        worker._fill_machine_detail_tables(groups, machines, skipped, filled)
+        assert page.locator('#spec1').input_value() == '1'
+        assert page.locator('#spec2').input_value() == '1'
+        assert 'Machine 1 Quantity (As Per Specification)' in filled
+        assert 'Machine 2 Quantity (As Per Specification)' in filled
+        browser.close()
+    print('PASS: machine quantities map correctly through rowspan continuation rows')
+
+
 if __name__ == '__main__':
     test_repeated_identifiers(sys.argv[1] if len(sys.argv) > 1 else None)
     test_online_only_model_fallback()
-
+    test_machine_quantity_columns_with_rowspans()
