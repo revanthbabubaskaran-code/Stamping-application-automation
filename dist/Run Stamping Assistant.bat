@@ -4,7 +4,8 @@ rem The app's Clear previous application action preserves the signed-in browser.
 rem It clears the selected CV, authorization/address files, and machine draft.
 rem With Use different address selected, the address PDF supplies the applicant name too.
 rem Machine data may come from a stamping transcription; portal upload can use another PDF.
-rem Confirm draft is ready snapshots the edited fields and machine CV references for filling.
+rem Confirm draft saves the user-selected Office/Site and Site Dormant/Other mode for filling.
+rem Confirm draft button acts as confirmation without a second review prompt.
 rem Portal retry detects the final Submit/Edit page after manual navigation.
 rem Both themes use larger fonts and stronger text contrast for visibility.
 rem Page two shows row/field progress, waits for delayed portal rows, and speeds up text entry.
@@ -31,6 +32,7 @@ echo The stamping executable was not found.
 echo Run build.ps1 first, or place this launcher beside TN_Stamping_Assistant_v01.69.exe.
 pause
 exit /b 1
+
 
 
 
