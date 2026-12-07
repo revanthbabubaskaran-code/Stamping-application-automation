@@ -704,7 +704,7 @@ class PortalWorker(threading.Thread):
                         if self._logged_in():
                             self.waiting_for_login = False
                             self.login_attempt_at = 0.0
-                            self.messages.put(("opened", "Reused the active signed-in Chromium page; it was not restarted or navigated away."))
+                            self.messages.put(("session_ready", "Reused the active signed-in Chromium session."))
                         else:
                             current_url = (self.page.url or "").strip().lower()
                             if self._is_login_page():
@@ -741,14 +741,22 @@ class PortalWorker(threading.Thread):
                         # workflow step for the new reviewed PDF.
                         self._restore_active_portal_page()
                         if not self._logged_in():
-                            raise RuntimeError("The existing portal session is no longer signed in. Sign in in the current Chromium window, then start the new application again.")
-                        self.ready_for_submit = False
-                        self.pending_application = None
-                        self.workflow_step = 0
-                        self.final_edit_retry_used = False
-                        self._navigate_to_stamping_form(force_new=True)
-                        report = self._fill_form(payload)
-                        self._publish_fill_report(report)
+                            if self._is_login_page():
+                                self.pending_application = payload
+                                self.waiting_for_login = True
+                                self._fill_login(payload.get("credentials", {}))
+                                self.messages.put(("opened", "The portal session needs sign-in again. Saved credentials were filled; complete CAPTCHA manually to continue this application."))
+                            else:
+                                raise RuntimeError("The current tab is not a signed-in Labour Department page. It was left unchanged; return to the portal confirmation page and retry.")
+                        else:
+                            self.messages.put(("session_ready", "Reusing the active signed-in Chromium session for a new application."))
+                            self.ready_for_submit = False
+                            self.pending_application = None
+                            self.workflow_step = 0
+                            self.final_edit_retry_used = False
+                            self._navigate_to_stamping_form(force_new=True)
+                            report = self._fill_form(payload)
+                            self._publish_fill_report(report)
                     elif cmd == "apply_all_parts":
                         applications = payload.get("applications", [])
                         if len(applications) < 2:
@@ -4443,6 +4451,7 @@ class App(tk.Tk):
         self._pdf_reading = False
         self._pdf_read_generation = 0
         self.worker: PortalWorker | None = None
+        self.portal_session_ready = False
         self.profile = {}
         try:
             self.profile = load_vault()
@@ -4552,6 +4561,33 @@ class App(tk.Tk):
             detail = (result.stderr or result.stdout or "PowerShell clipboard command failed").strip()
             raise RuntimeError(detail)
 
+    def _copy_text_with_fallback(self, value, owner=None):
+        """Copy text through native, Tk, then Windows clipboard fallbacks."""
+        value = str(value)
+        native_error = None
+        try:
+            self._copy_text_to_clipboard(value, owner or self)
+            return
+        except Exception as exc:
+            native_error = exc
+        try:
+            widget = owner or self
+            widget.clipboard_clear()
+            widget.clipboard_append(value)
+            widget.update()
+            if widget.clipboard_get() != value:
+                raise tk.TclError("Clipboard verification failed")
+            return
+        except Exception as tk_error:
+            try:
+                self._copy_text_via_powershell(value)
+                return
+            except Exception as powershell_error:
+                raise RuntimeError(
+                    f"Clipboard copy failed. Native: {native_error}; Tk: {tk_error}; "
+                    f"Windows fallback: {powershell_error}"
+                ) from powershell_error
+
     def _show_copyable_error(self, title, message, parent=None):
         """Show an error in selectable text with a one-click copy action."""
         p = getattr(self, "palette", {"bg": "#f3f6fa", "card": "#ffffff", "fg": "#243247", "border": "#c5ccd6", "selection": "#b7d7f0"})
@@ -4595,35 +4631,15 @@ class App(tk.Tk):
             text.focus_set()
             return "break"
         def copy_error(_event=None):
-            copied = False
-            native_exc = tk_exc = None
             try:
-                self._copy_text_to_clipboard(str(message), dialog)
+                self._copy_text_with_fallback(str(message), dialog)
                 feedback.set("Copied. Paste with Ctrl+V.")
-                copied = True
             except Exception as exc:
-                native_exc = exc
-                try:
-                    dialog.clipboard_clear()
-                    dialog.clipboard_append(str(message))
-                    dialog.update()
-                    if dialog.clipboard_get() != str(message):
-                        raise tk.TclError("Clipboard verification failed")
-                    feedback.set("Copied. Paste with Ctrl+V.")
-                    copied = True
-                except Exception as exc:
-                    tk_exc = exc
-            if not copied:
-                try:
-                    self._copy_text_via_powershell(str(message))
-                    feedback.set("Copied. Paste with Ctrl+V.")
-                    copied = True
-                except Exception as ps_exc:
-                    select_all()
-                    feedback.set(f"Copy failed ({native_exc}; {tk_exc}; {ps_exc}). The text is selected; choose Save error… to get a text file.")
+                select_all()
+                feedback.set(f"Copy failed ({exc}). The message is selected; choose Save error… as a fallback.")
             # On failure, let Tk's standard Text class binding handle Ctrl+C.
             # Returning "break" here used to swallow that fallback keystroke.
-            return "break" if copied else None
+            return "break" if feedback.get().startswith("Copied") else None
         def save_error():
             path = filedialog.asksaveasfilename(parent=dialog, title="Save error message", defaultextension=".txt", initialfile="stamping_error.txt", filetypes=[("Text files", "*.txt")])
             if not path:
@@ -4798,7 +4814,6 @@ class App(tk.Tk):
             self.previous_info_label.configure(wraplength=wrap)
             self.status_label.configure(wraplength=wrap)
             self.application_part_info_label.configure(wraplength=max(320, width - 340))
-            self.session_action_hint.configure(wraplength=max(260, width - 360))
             self.draft_confirmation_status_label.configure(wraplength=max(280, width - 260))
         columns = self._machine_columns_for_width(event.width)
         if columns != self._machine_layout_columns:
@@ -4818,6 +4833,9 @@ class App(tk.Tk):
         header = ttk.Frame(outer)
         header.pack(fill="x")
         ttk.Label(header, text="TN Stamping Assistant", style="Title.TLabel").pack(side="left", anchor="w")
+        ttk.Button(
+            header, text="Clear previous application", command=self.clear_previous_application,
+        ).pack(side="right", padx=(10, 0))
         ttk.Label(header, text="Theme", style="TLabel").pack(side="right", padx=(10, 6))
         self.theme_mode_var = tk.StringVar(value="Auto")
         self.theme_selector = ttk.Combobox(header, textvariable=self.theme_mode_var, values=("Auto", "Light", "Dark"), state="readonly", width=10)
@@ -4893,9 +4911,6 @@ class App(tk.Tk):
         pdf_action_row.pack(fill="x", pady=(8, 6))
         self.read_pdf_button = ttk.Button(pdf_action_row, text="Read PDF and fill draft", command=self.read_pdf, style="Primary.TButton")
         self.read_pdf_button.pack(side="left", padx=(0, 8))
-        ttk.Button(
-            pdf_action_row, text="Clear previous application", command=self.clear_previous_application,
-        ).pack(side="left")
         choice_row = ttk.Frame(first_page, style="Card.TFrame")
         choice_row.pack(fill="x", pady=(4, 8))
         self.stamping_place_var = tk.StringVar(value="Select")
@@ -4948,27 +4963,18 @@ class App(tk.Tk):
         self.draft_confirmation_status_label.pack(side="left", fill="x", expand=True, padx=(4, 12))
         action_buttons = ttk.Frame(action, style="Card.TFrame")
         action_buttons.pack(fill="x")
-        ttk.Button(action_buttons, text="Start application", command=self.open_portal, style="Primary.TButton").pack(side="left", padx=(0, 8))
+        self.start_application_button = ttk.Button(
+            action_buttons, text="Start / new application (reuse session)",
+            command=self.start_or_new_application, style="Primary.TButton",
+        )
+        self.start_application_button.pack(side="left", padx=(0, 8))
         ttk.Button(action_buttons, text="Fill now / retry", command=self.fill_application).pack(side="left", padx=8)
         ttk.Button(action_buttons, text="Submit application", command=self.submit_application).pack(side="left", padx=8)
-        session_action = ttk.Frame(body, style="Card.TFrame", padding=(14, 0, 14, 10))
-        session_action.pack(fill="x", pady=(0, 4))
-        session_buttons_row = ttk.Frame(session_action, style="Card.TFrame")
-        session_buttons_row.pack(fill="x")
-        self.new_application_button = ttk.Button(
-            session_buttons_row, text="New application (keep signed-in session)",
-            command=self.start_new_application_in_session,
-        )
-        self.new_application_button.pack(side="left")
-        self.session_action_hint = ttk.Label(
-            session_action, text="Uses the current Chromium login and opens a fresh New Stamping form.",
-            style="Muted.Card.TLabel", wraplength=600,
-        )
-        self.session_action_hint.pack(fill="x", anchor="w", pady=(6, 0))
         self.start_all_parts_button = ttk.Button(
-            session_buttons_row, text="Start all parts (same login)",
+            action_buttons, text="Start all parts (same login)",
             command=self.start_all_application_parts,
         )
+        self.start_all_parts_button.pack(side="left", padx=8)
         self.status = tk.StringVar(value="Ready. Choose documents, review the PDF draft, then open the portal.")
         self.status_label = ttk.Label(body, textvariable=self.status, style="Sub.TLabel", wraplength=930)
         self.status_label.pack(anchor="w", pady=(10, 0))
@@ -4984,10 +4990,37 @@ class App(tk.Tk):
         ttk.Label(frame, text=label, width=40, style="Card.TLabel").pack(side="left")
         display = tk.StringVar(value="No file selected")
         self.files[key + "_display"] = display
-        ttk.Label(frame, textvariable=display, style="Muted.Card.TLabel").pack(side="left", fill="x", expand=True, padx=8)
+        display_label = ttk.Label(frame, textvariable=display, style="Muted.Card.TLabel", cursor="hand2")
+        display_label.pack(side="left", fill="x", expand=True, padx=8)
         button = ttk.Button(frame, text="Choose file", command=lambda: self.choose_file(key, file_filter), state="normal" if enabled else "disabled")
         button.pack(side="right")
         self.file_buttons[key] = button
+
+        def show_file_menu(event):
+            path = str(self.files.get(key, "")).strip()
+            if not path:
+                return "break"
+            menu = tk.Menu(self, tearoff=0)
+            menu.add_command(label="Copy file path", command=lambda: copy_value(path, "Copied file path."))
+            menu.add_command(label="Copy file name", command=lambda: copy_value(Path(path).name, "Copied file name."))
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+            return "break"
+
+        def copy_value(value, confirmation):
+            try:
+                self._copy_text_with_fallback(value, frame)
+                self.status.set(confirmation)
+            except Exception as exc:
+                self._show_copyable_error("Could not copy file details", str(exc))
+
+        for widget in (frame, display_label):
+            widget.bind("<Button-3>", show_file_menu)
+            widget.bind("<Shift-F10>", lambda _event: show_file_menu(
+                type("ContextEvent", (), {"x_root": widget.winfo_rootx(), "y_root": widget.winfo_rooty()})()
+            ))
 
     def _portal_upload_path(self):
         if self.use_separate_upload_var.get():
@@ -5229,12 +5262,12 @@ class App(tk.Tk):
     def read_pdf(self):
         path = self.files.get("certificate")
         if not path:
-            messagebox.showerror("Previous certificate required", "Select the previous CV or purchase invoice PDF first.")
+            self._show_copyable_error("Previous certificate required", "Select the previous CV or purchase invoice PDF first.")
             return
         use_address_source = bool(self.use_different_address_var.get())
         address_path = self.files.get("address_source", "") if use_address_source else ""
         if use_address_source and not address_path:
-            messagebox.showerror("Address PDF required", "Select an address source PDF or turn off Use different address.")
+            self._show_copyable_error("Address PDF required", "Select an address source PDF or turn off Use different address.")
             return
         if self._pdf_reading:
             return
@@ -5283,7 +5316,7 @@ class App(tk.Tk):
             return
         page_count, meaningful_page_count, values, machines = payload
         if not machines:
-            messagebox.showerror("No selectable text found", "This PDF appears to be a scan. Use a text-searchable PDF; OCR is not included in this local build.")
+            self._show_copyable_error("No selectable text found", "This PDF appears to be a scan. Use a text-searchable PDF; OCR is not included in this local build.")
             return
         account_index = self.account_combo.current()
         account = self.accounts[account_index] if 0 <= account_index < len(self.accounts) else {}
@@ -5489,7 +5522,7 @@ class App(tk.Tk):
     def edit_account(self):
         index = self.account_combo.current()
         if index < 0 or index >= len(self.accounts):
-            messagebox.showerror("Choose an account", "Select an email from the dropdown before editing its credentials.")
+            self._show_copyable_error("Choose an account", "Select an email from the dropdown before editing its credentials.")
             return
         self.add_account(edit_index=index)
 
@@ -5532,7 +5565,7 @@ class App(tk.Tk):
             try:
                 content = Path(path).read_bytes()
                 if len(content) > 1024 * 1024:
-                    messagebox.showerror("Image too large", "The portal accepts uploaded files up to 1 MB. Choose a smaller PAN image.", parent=window)
+                    self._show_copyable_error("Image too large", "The portal accepts uploaded files up to 1 MB. Choose a smaller PAN image.", parent=window)
                     return
                 image_data["b64"] = base64.b64encode(content).decode("ascii")
                 image_data["name"] = Path(path).name
@@ -5588,17 +5621,17 @@ class App(tk.Tk):
         def save_account():
             email, password = email_var.get().strip(), password_var.get()
             if not email or not password:
-                messagebox.showerror("Missing sign-in", "Enter the registered email and portal password.", parent=window)
+                self._show_copyable_error("Missing sign-in", "Enter the registered email and portal password.", parent=window)
                 return
             if not pan_name_var.get().strip() or not pan_number_var.get().strip() or not pan_date_var.get().strip() or not image_data["b64"]:
-                messagebox.showerror("PAN profile incomplete", "Enter the PAN name, number, and date, and choose a PAN card image.", parent=window)
+                self._show_copyable_error("PAN profile incomplete", "Enter the PAN name, number, and date, and choose a PAN card image.", parent=window)
                 return
             old_accounts = self.accounts
             match_index = next((i for i, item in enumerate(self.accounts) if item.get("username", "").casefold() == email.casefold()), None)
             if edit_index is not None:
                 duplicate = match_index is not None and match_index != edit_index
                 if duplicate:
-                    messagebox.showerror("Email already saved", "That email belongs to another saved account. Use a unique email address.", parent=window)
+                    self._show_copyable_error("Email already saved", "That email belongs to another saved account. Use a unique email address.", parent=window)
                     return
                 match_index = edit_index
             record = dict(self.accounts[match_index]) if match_index is not None else {}
@@ -5636,34 +5669,17 @@ class App(tk.Tk):
         ttk.Button(buttons, text="Save changes" if edit_index is not None else "Save account", command=save_account, style="Primary.TButton").pack(side="left")
         ttk.Button(buttons, text="Cancel", command=window.destroy).pack(side="right")
 
-    def open_portal(self):
-        self._on_account_selected()
-        if not self.user_var.get() or not self.pass_var.get():
-            messagebox.showerror("Sign-in needed", "Choose an email from the dropdown or add an account.")
-            return
-        self._remember_selected_account()
-        self._ensure_worker()
-        has_draft = bool(self.machine_rows and self.files.get("certificate"))
-        if has_draft and not self._validate_draft_confirmation():
-            return
-        try:
-            self.worker.send("open", {"credentials": {"username": self.user_var.get(), "password": self.pass_var.get()}, "application": self._payload_for_fill() if has_draft else None})
-            self.status.set("Opening bundled Chromium and filling saved sign-in. Enter the CAPTCHA in that window; a reviewed PDF draft will continue automatically after login." if has_draft else "Opening bundled Chromium and filling saved sign-in. Enter the CAPTCHA there. Read the PDF draft, then choose Fill now / retry after login.")
-        except Exception as exc:
-            self.status.set(f"Could not start Chromium: {exc}")
-            self._show_copyable_error("Could not start Chromium", str(exc))
-
     def _ensure_worker(self):
         if not self.worker or not self.worker.is_alive(): self.worker = PortalWorker(self.msgq)
 
     def fill_application(self):
         self._on_account_selected()
         if not self.user_var.get() or not self.pass_var.get():
-            messagebox.showerror("Sign-in needed", "Choose an email from the dropdown or add an account.")
+            self._show_copyable_error("Sign-in needed", "Choose an email from the dropdown or add an account.")
             return
         self._remember_selected_account()
         if not self.files.get("certificate") or not self.machine_rows:
-            messagebox.showerror("PDF draft required", "Choose the previous CV PDF and select Read PDF and fill draft first.")
+            self._show_copyable_error("PDF draft required", "Choose the previous CV PDF and select Read PDF and fill draft first.")
             return
         if not self._validate_draft_confirmation():
             return
@@ -5677,43 +5693,48 @@ class App(tk.Tk):
             self.status.set(f"Could not start Chromium: {exc}")
             self._show_copyable_error("Could not start Chromium", str(exc))
 
-    def start_new_application_in_session(self):
+    def start_or_new_application(self):
         self._on_account_selected()
         if not self.user_var.get() or not self.pass_var.get():
-            messagebox.showerror("Sign-in details needed", "Choose an email from the saved account dropdown first.")
+            self._show_copyable_error("Sign-in details needed", "Choose an email from the saved account dropdown first.")
             return
         self._remember_selected_account()
         if not self.files.get("certificate") or not self.machine_rows:
-            messagebox.showerror("PDF draft required", "Choose the Previous CV PDF and select Read PDF and fill draft first.")
+            self._show_copyable_error("PDF draft required", "Choose the Previous CV PDF and select Read PDF and fill draft first.")
             return
         if not self._validate_draft_confirmation():
             return
-        if not messagebox.askyesno(
+        continuing_session = bool(self.portal_session_ready and self.worker and self.worker.is_alive())
+        if continuing_session and not messagebox.askyesno(
             "Start another stamping application",
-            "This will leave the current portal page and open a fresh New Stamping form in the already signed-in Chromium session. The current application will not be submitted. Continue?",
+            "This will open a fresh New Stamping form in the current signed-in session. Any unfinished portal form will be left as-is and will not be submitted. Continue?",
         ):
             return
-        self._ensure_worker()
         payload = self._payload_for_fill()
         payload["credentials"] = {"username": self.user_var.get(), "password": self.pass_var.get()}
         try:
-            self.worker.send("new_application", payload)
-            self.status.set("Reusing the current signed-in Chromium session and opening a fresh New Stamping form.")
+            self._ensure_worker()
+            if continuing_session:
+                self.worker.send("new_application", payload)
+                self.status.set("Reusing the current signed-in Chromium session for a fresh New Stamping form.")
+            else:
+                self.worker.send("open", {"credentials": payload["credentials"], "application": payload})
+                self.status.set("Opening Chromium and filling saved sign-in. Enter CAPTCHA manually; the confirmed draft continues after login.")
         except Exception as exc:
-            self.status.set(f"Could not start a new application in the current session: {exc}")
-            self._show_copyable_error("Could not reuse signed-in session", str(exc))
+            self.status.set(f"Could not start the application in the current session: {exc}")
+            self._show_copyable_error("Could not start application", str(exc))
 
     def start_all_application_parts(self):
         self._on_account_selected()
         if not self.user_var.get() or not self.pass_var.get():
-            messagebox.showerror("Sign-in details needed", "Choose an email from the saved account dropdown first.")
+            self._show_copyable_error("Sign-in details needed", "Choose an email from the saved account dropdown first.")
             return
         self._remember_selected_account()
         if len(self.application_part_states) < 2:
-            messagebox.showerror("No split parts", "Read a PDF with more than 40 machine records first.")
+            self._show_copyable_error("No split parts", "Read a PDF with more than 40 machine records first.")
             return
         if self.active_application_part != 0:
-            messagebox.showerror("Select Part 1", "Choose Part 1 and confirm its draft before starting the complete split application.")
+            self._show_copyable_error("Select Part 1", "Choose Part 1 and confirm its draft before starting the complete split application.")
             return
         if not self._validate_draft_confirmation():
             return
@@ -5802,10 +5823,10 @@ class App(tk.Tk):
 
     def submit_application(self):
         if not self.worker or not self.worker.is_alive():
-            messagebox.showerror("Sign in first", "Log in through the app browser and prepare the application first.")
+            self._show_copyable_error("Sign in first", "Log in through the app browser and prepare the application first.")
             return
         if not self.worker.ready_for_submit:
-            messagebox.showerror("Finish the review pages first", "Use Start application or Fill now / retry and complete the portal pages through the final review page before submitting.")
+            self._show_copyable_error("Finish the review pages first", "Use Start application or Fill now / retry and complete the portal pages through the final review page before submitting.")
             return
         if not messagebox.askyesno("Submit application", "Submit this completed application to the Tamil Nadu Labour Department?\n\nReview the portal pages first. This is the final application submission; the app will not make a payment."):
             return
@@ -5828,20 +5849,20 @@ class App(tk.Tk):
 
     def confirm_draft(self):
         if not self.files.get("certificate") or not self.machine_rows:
-            messagebox.showerror("Read the PDF first", "Choose the certificate, then select Read PDF and fill draft before confirming.")
+            self._show_copyable_error("Read the PDF first", "Choose the certificate, then select Read PDF and fill draft before confirming.")
             return
         if self.use_separate_upload_var.get() and not self.files.get("portal_upload"):
-            messagebox.showerror(
+            self._show_copyable_error(
                 "Portal upload PDF required",
                 "Choose the separate PDF that should be uploaded to the portal, or turn off the separate-upload option.",
             )
             return
         place = self.stamping_place_var.get().strip().casefold()
         if place not in {"office", "site"}:
-            messagebox.showerror("Choose Office or Site", "Select whether this application is for Office or Site stamping before confirming the draft.")
+            self._show_copyable_error("Choose Office or Site", "Select whether this application is for Office or Site stamping before confirming the draft.")
             return
         if place == "site" and self.site_status_var.get().strip().casefold() not in {"dormant", "other"}:
-            messagebox.showerror("Choose Dormant or Other", "For Site stamping, select Dormant or Other before confirming the draft.")
+            self._show_copyable_error("Choose Dormant or Other", "For Site stamping, select Dormant or Other before confirming the draft.")
             return
         if not messagebox.askyesno("Confirm application draft", "Have you reviewed the PDF values, machine details, stamping location, and site Dormant/Other choice? Confirm only when the draft is ready to fill the portal."):
             return
@@ -5872,11 +5893,11 @@ class App(tk.Tk):
     def _validate_draft_confirmation(self, show_error=True):
         if not self.draft_confirmed.get() or not self.confirmed_application_payloads:
             if show_error:
-                messagebox.showerror("Confirm the draft first", "Review the PDF values and select the confirmation box before starting or filling the application.")
+                self._show_copyable_error("Confirm the draft first", "Review the PDF values and select the confirmation box before starting or filling the application.")
             return False
         if self.use_separate_upload_var.get() and not self.files.get("portal_upload"):
             if show_error:
-                messagebox.showerror(
+                self._show_copyable_error(
                     "Portal upload PDF required",
                     "Choose the separate PDF that should be uploaded to the portal, or turn off the separate-upload option.",
                 )
@@ -5884,11 +5905,11 @@ class App(tk.Tk):
         place = self.stamping_place_var.get().strip().casefold()
         if place not in {"office", "site"}:
             if show_error:
-                messagebox.showerror("Choose Office or Site", "Select whether this application is for Office or Site stamping before confirming the draft.")
+                self._show_copyable_error("Choose Office or Site", "Select whether this application is for Office or Site stamping before confirming the draft.")
             return False
         if place == "site" and self.site_status_var.get().strip().casefold() not in {"dormant", "other"}:
             if show_error:
-                messagebox.showerror("Choose Dormant or Other", "For Site stamping, select Dormant or Other before confirming the draft.")
+                self._show_copyable_error("Choose Dormant or Other", "For Site stamping, select Dormant or Other before confirming the draft.")
             return False
         return True
 
@@ -5916,15 +5937,20 @@ class App(tk.Tk):
                 elif kind == "submitted":
                     self.status.set(value)
                 elif kind == "login_ok":
+                    self.portal_session_ready = True
                     self.status.set("Sign-in complete.")
+                elif kind == "session_ready":
+                    self.portal_session_ready = True
+                    self.status.set(value)
                 elif kind == "login_failed":
+                    self.portal_session_ready = False
                     self.status.set(value); self._show_copyable_error("Sign-in failed", value)
                 elif kind == "ready_to_submit":
                     self.status.set(value)
                 elif kind == "multi_part_started":
                     self.application_part_combo.configure(state="disabled")
                     self.start_all_parts_button.configure(state="disabled")
-                    self.new_application_button.configure(state="disabled")
+                    self.start_application_button.configure(state="disabled")
                     self.status.set(f"Multi-part run active: {value} applications will use this signed-in Chromium session. Confirm each Submit manually; payment remains manual.")
                 elif kind == "multi_part_part":
                     part_index, total_parts = value
@@ -5937,7 +5963,7 @@ class App(tk.Tk):
                 elif kind == "multi_part_done":
                     self.application_part_combo.configure(state="readonly")
                     self.start_all_parts_button.configure(state="normal")
-                    self.new_application_button.configure(state="normal")
+                    self.start_application_button.configure(state="normal")
                     self.status.set(value)
                 elif kind == "progress":
                     self.status.set(value)
@@ -5949,3 +5975,4 @@ class App(tk.Tk):
 
 if __name__ == "__main__":
     App().mainloop()
+
