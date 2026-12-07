@@ -4635,6 +4635,7 @@ class App(tk.Tk):
             self.text_zoom = 1.0
         self.files = {"certificate": "", "authorization": "", "address_source": "", "portal_upload": ""}
         self.confirmed_application_payloads = []
+        self.confirmed_stamping_place = ""
         self.file_buttons = {}
         self.vars = {}
         self.machine_rows = []
@@ -5247,6 +5248,7 @@ class App(tk.Tk):
         self.machine_rows = []
         self.machine_metadata = []
         self.confirmed_application_payloads = []
+        self.confirmed_stamping_place = ""
         if hasattr(self, "draft_confirmed"):
             self.draft_confirmed.set(False)
             if hasattr(self, "draft_confirmation_status"):
@@ -5344,6 +5346,7 @@ class App(tk.Tk):
         if getattr(self, "draft_confirmed", None) and self.draft_confirmed.get():
             self.draft_confirmed.set(False)
             self.confirmed_application_payloads = []
+            self.confirmed_stamping_place = ""
             self.draft_confirmation_status.set("Draft values changed. Confirm the edited draft again before filling.")
 
     def clear_previous_application(self):
@@ -5943,7 +5946,11 @@ class App(tk.Tk):
                 if index < len(self.machine_metadata):
                     item.update(self.machine_metadata[index])
                 source_machine_rows.append(item)
-        fields["Stamping office/site"] = self.stamping_place_var.get().strip()
+        # During confirmation this is snapshotted once and applied to every
+        # application part, so a later widget refresh cannot substitute the
+        # certificate's historical Office/Site label.
+        selected_place = str(getattr(self, "_draft_place_being_confirmed", "") or self.stamping_place_var.get()).strip()
+        fields["Stamping office/site"] = selected_place
         fields["Dormant / Other"] = self.site_status_var.get().strip() if fields["Stamping office/site"].casefold() == "site" else ""
         # Keep edited applicant and establishment names independently. The
         # parser initially seeds both from the certificate/address PDF, while
@@ -6015,6 +6022,7 @@ class App(tk.Tk):
 
     def _on_application_choice_changed(self, _event=None):
         self.confirmed_application_payloads = []
+        self.confirmed_stamping_place = ""
         self.draft_confirmed.set(False)
         self.draft_confirmation_status.set("Choices changed; confirm the draft again.")
         self._sync_site_choice()
@@ -6036,10 +6044,14 @@ class App(tk.Tk):
         if place == "site" and self.site_status_var.get().strip().casefold() not in {"dormant", "other"}:
             self._show_copyable_error("Choose Dormant or Other", "For Site stamping, select Dormant or Other before confirming the draft.")
             return
-        if not messagebox.askyesno("Confirm application draft", "Have you reviewed the PDF values, machine details, stamping location, and site Dormant/Other choice? Confirm only when the draft is ready to fill the portal."):
-            return
+        selected_place = "Office" if place == "office" else "Site"
+        # The button itself is the user's confirmation. Do not show a second
+        # review dialog, which previously made it easy to dismiss or confuse
+        # the chosen Office/Site mode. The explicit UI choice overrides the
+        # mode detected in the source PDF for every split application part.
         try:
             self._store_active_application_part()
+            self._draft_place_being_confirmed = selected_place
             if self.application_part_states:
                 self.confirmed_application_payloads = [
                     self._application_payload(index)
@@ -6047,12 +6059,33 @@ class App(tk.Tk):
                 ]
             else:
                 self.confirmed_application_payloads = [self._application_payload()]
+            self._draft_place_being_confirmed = ""
+            incorrect_parts = [
+                index + 1 for index, payload in enumerate(self.confirmed_application_payloads)
+                if str(payload.get("fields", {}).get("Stamping office/site", "")).strip().casefold() != place
+            ]
+            if incorrect_parts:
+                raise RuntimeError(
+                    f"The confirmed stamping location changed while saving the draft. Expected {selected_place} "
+                    f"for every part; mismatched part(s): {', '.join(map(str, incorrect_parts))}. "
+                    "Review the choice and confirm again."
+                )
         except Exception as exc:
+            self._draft_place_being_confirmed = ""
             self.confirmed_application_payloads = []
+            self.confirmed_stamping_place = ""
             self._show_copyable_error("Could not save the reviewed draft", str(exc))
             return
+        self.confirmed_stamping_place = selected_place
         self.draft_confirmed.set(True)
-        self.draft_confirmation_status.set("Reviewed edits saved. Form filling will use this confirmed draft.")
+        if place == "site":
+            self.draft_confirmation_status.set(
+                f"Draft confirmed for Site stamping ({self.site_status_var.get().strip()}). This selected mode will be used."
+            )
+        else:
+            self.draft_confirmation_status.set(
+                "Draft confirmed for Office stamping. Dormant/Other does not apply; this selected mode will be used."
+            )
 
     def _payload_for_fill(self, part_index=None):
         if not self.draft_confirmed.get() or not self.confirmed_application_payloads:
@@ -6083,6 +6116,28 @@ class App(tk.Tk):
             if show_error:
                 self._show_copyable_error("Choose Dormant or Other", "For Site stamping, select Dormant or Other before confirming the draft.")
             return False
+        expected_place = "Office" if place == "office" else "Site"
+        for index, payload in enumerate(self.confirmed_application_payloads, start=1):
+            saved_fields = payload.get("fields", {})
+            saved_place = str(saved_fields.get("Stamping office/site", "")).strip()
+            if saved_place.casefold() != place:
+                if show_error:
+                    self._show_copyable_error(
+                        "Confirm the selected stamping mode",
+                        f"Application part {index} was saved as {saved_place or 'an unknown mode'}, "
+                        f"but {expected_place} is selected now. Confirm the draft again to use {expected_place}.",
+                    )
+                return False
+            saved_dormant = str(saved_fields.get("Dormant / Other", "")).strip()
+            if place == "site" and saved_dormant.casefold() != self.site_status_var.get().strip().casefold():
+                if show_error:
+                    self._show_copyable_error(
+                        "Confirm the Site choice",
+                        f"Application part {index} was saved with Site Dormant/Other set to "
+                        f"{saved_dormant or 'blank'}, but {self.site_status_var.get().strip()} is selected now. "
+                        "Confirm the draft again to use the selected value.",
+                    )
+                return False
         return True
 
     def _poll(self):
@@ -6147,4 +6202,5 @@ class App(tk.Tk):
 
 if __name__ == "__main__":
     App().mainloop()
+
 
