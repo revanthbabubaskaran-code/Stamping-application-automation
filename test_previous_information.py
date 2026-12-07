@@ -170,7 +170,38 @@ def test_machine_quantity_columns_with_rowspans():
     print('PASS: machine quantities map correctly through rowspan continuation rows')
 
 
+def test_final_review_reads_input_values_and_formatted_cvs():
+    """Final review rows may store values in readonly controls, not cell text."""
+    html = '''
+    <h3>Items to be verified</h3>
+    <table><thead><tr><th>Machine No.</th><th>Previous CV No.</th><th>Denomination</th></tr></thead>
+      <tbody>
+        <tr><td><input readonly value="20241626"></td><td><input readonly value="NMK/83/040621"></td><td>100 kg.</td></tr>
+        <tr><td>20241627</td><td><select><option selected>NMK/83/040622</option></select></td><td><input readonly value="200 kg."></td></tr>
+      </tbody>
+    </table>'''
+    machines = [
+        {'Machine number': '20241626', 'Previous CV number': 'NMK/83/040621',
+         'Weights': '100 kg.'},
+        {'Machine number': '20241627', 'Previous CV number': 'NMK/83/040622',
+         'Weights': '200 kg.'},
+    ]
+    with sync_playwright() as pw:
+        chrome = next((ROOT / '.pw-browsers').glob('chromium-*/chrome-win64/chrome.exe'))
+        browser = pw.chromium.launch(executable_path=str(chrome), headless=True)
+        page = browser.new_page()
+        page.set_content(html)
+        worker = PortalWorker(queue.Queue())
+        worker.page = page
+        missing = []
+        worker._verify_final_review_cvs(machines, missing)
+        assert not missing, missing
+        browser.close()
+    print('PASS: final review confirms formatted CVs and values inside readonly controls')
+
+
 if __name__ == '__main__':
     test_repeated_identifiers(sys.argv[1] if len(sys.argv) > 1 else None)
     test_online_only_model_fallback()
     test_machine_quantity_columns_with_rowspans()
+    test_final_review_reads_input_values_and_formatted_cvs()
