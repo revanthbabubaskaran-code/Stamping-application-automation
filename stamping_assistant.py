@@ -6026,6 +6026,17 @@ class App(tk.Tk):
         self.draft_confirmed.set(False)
         self.draft_confirmation_status.set("Choices changed; confirm the draft again.")
         self._sync_site_choice()
+        # Keep the visible draft fields aligned with the explicit choice. The
+        # PDF's historical mode is only an initial suggestion and must not
+        # remain visible as though it will be submitted after an override.
+        selected_place = self.stamping_place_var.get().strip()
+        if "Stamping office/site" in self.vars:
+            self.vars["Stamping office/site"].set(selected_place if selected_place in {"Office", "Site"} else "")
+        if "Dormant / Other" in self.vars:
+            selected_status = self.site_status_var.get().strip()
+            self.vars["Dormant / Other"].set(
+                selected_status if selected_place == "Site" and selected_status in {"Dormant", "Other"} else ""
+            )
 
     def confirm_draft(self):
         if not self.files.get("certificate") or not self.machine_rows:
