@@ -205,3 +205,4 @@ if __name__ == '__main__':
     test_online_only_model_fallback()
     test_machine_quantity_columns_with_rowspans()
     test_final_review_reads_input_values_and_formatted_cvs()
+
