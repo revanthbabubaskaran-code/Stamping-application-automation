@@ -12,12 +12,14 @@ rem Page two shows row/field progress, waits for delayed portal rows, and speeds
 rem Login reloads refill saved credentials when the new form appears; CAPTCHA stays manual.
 rem The same signed-in portal session is recognized on payment confirmation return.
 rem The sign-in dropdown restores the last account used for portal work.
+rem Windows gets a separate taskbar identity; Ctrl+Alt+Shift+R restores the app, with Ctrl+Alt+Shift+F12 as a fallback.
+rem If Chromium is closed during a pending run, the assistant stops that worker after one error instead of retrying a dead session.
 rem Errors use selectable copyable dialogs; right-click a selected document to copy its path.
 rem One Start / new application button selects login or current-session reuse.
 rem New application navigation pauses safely if a redirect to SBI payment is active.
 rem Page two waits and rescans the live machine table, then confirms each row before moving on.
 rem PDF license numbers are separated from appended validity dates.
-rem A- / A+ adjusts text from 75% to 150%; 100% is 80% of the former default.
+rem A- / A+ adjusts text from 75% to 150%, with 100% as the default.
 setlocal
 cd /d "%~dp0"
 if exist "%~dp0dist\TN_Stamping_Assistant_v01.69.exe" (
