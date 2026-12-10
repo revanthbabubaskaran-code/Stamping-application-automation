@@ -49,8 +49,9 @@ $comparisonDestination = Join-Path $project "dist\address_comparison"
 New-Item -ItemType Directory -Path $comparisonDestination -Force | Out-Null
 foreach ($name in @("README.md", "location_options.json")) {
     $destinationFile = Join-Path $comparisonDestination $name
-    if (-not (Test-Path -LiteralPath $destinationFile)) {
-        Copy-Item -LiteralPath (Join-Path $comparisonSource $name) -Destination $destinationFile
+    $sourceFile = Join-Path $comparisonSource $name
+    if ((Test-Path -LiteralPath $sourceFile) -and -not (Test-Path -LiteralPath $destinationFile)) {
+        Copy-Item -LiteralPath $sourceFile -Destination $destinationFile
     }
 }
 
