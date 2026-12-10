@@ -26,6 +26,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "TN Stamping Assistant"
+APP_USER_MODEL_ID = "TNStampingAssistant.Desktop.01.69"
 PORTAL_URL = "https://labour.tn.gov.in/services/users/login?redirect=%2Fstamping-labours"
 STAMPING_URL = "https://labour.tn.gov.in/services/stamping-labours/stamping"
 STAMPING_LIST_URL = "https://labour.tn.gov.in/services/stamping-labours"
@@ -40,6 +41,17 @@ else:
     bundled_browsers = Path(__file__).resolve().parent / ".pw-browsers"
     if bundled_browsers.is_dir():
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(bundled_browsers)
+
+# Keep Windows from grouping the assistant under whichever app launched it
+# (ChatGPT during remote-assisted runs). This gives it a dedicated taskbar icon.
+if os.name == "nt":
+    try:
+        _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        _shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [ctypes.c_wchar_p]
+        _shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+        _shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
 
 FIELD_LABELS = {
     "Applicant / establishment name": ["name of the applicant", "applicant name", "name of the user", "name of the owner", "name of establishment", "trader name", "business name"],
@@ -212,6 +224,61 @@ def pdf_text(path: str) -> str:
         return "\n".join(page.extract_text() or "" for page in pdf.pages)
 
 
+def _configure_tesseract(pytesseract_module):
+    """Prefer OCR bundled beside the frozen app, then the standard Windows install."""
+    candidates = []
+    if getattr(sys, "_MEIPASS", None):
+        candidates.append(Path(sys._MEIPASS) / "Tesseract-OCR" / "tesseract.exe")
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "Tesseract-OCR" / "tesseract.exe")
+    candidates.append(Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe"))
+    for executable in candidates:
+        if executable.is_file():
+            pytesseract_module.pytesseract.tesseract_cmd = str(executable)
+            return str(executable)
+    # Leave the wrapper's default command intact so PATH is used as final fallback.
+    return pytesseract_module.pytesseract.tesseract_cmd
+
+
+def _ocr_page(page, page_number):
+    try:
+        import pytesseract
+        from PIL import Image
+        import pypdfium2 as pdfium
+    except ImportError as exc:
+        raise RuntimeError("OCR support is missing. Reinstall the app with its OCR dependencies.") from exc
+    _configure_tesseract(pytesseract)
+    try:
+        bitmap = page.to_image(resolution=300).original
+        return pytesseract.image_to_string(bitmap, lang="eng", config="--psm 3")
+    except pytesseract.TesseractNotFoundError as exc:
+        raise RuntimeError("Tesseract OCR was not found. Install Tesseract OCR or add it to PATH, then retry.") from exc
+    except Exception as exc:
+        if "tesseract" in str(exc).casefold() and "not found" in str(exc).casefold():
+            raise RuntimeError("Tesseract OCR was not found. Install Tesseract OCR or add it to PATH, then retry.") from exc
+        raise
+
+
+def _ocr_image_file(path):
+    try:
+        import pytesseract
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise RuntimeError("OCR support is missing. Reinstall the app with its OCR dependencies.") from exc
+    _configure_tesseract(pytesseract)
+    try:
+        with Image.open(path) as opened:
+            image = ImageOps.exif_transpose(opened).convert("RGB")
+            if max(image.size) < 2400:
+                scale = min(3.0, 2400 / max(image.size))
+                image = image.resize((int(image.width * scale), int(image.height * scale)))
+        return pytesseract.image_to_string(image, lang="eng", config="--psm 3")
+    except pytesseract.TesseractNotFoundError as exc:
+        raise RuntimeError("Tesseract OCR was not found. Install Tesseract OCR or add it to PATH, then retry.") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Could not read/OCR image file: {exc}") from exc
+
+
 def normalize_text(value: str) -> str:
     normalized = re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
     return re.sub(r"(?<=\d)\s+(?=[a-z])", "", normalized)
@@ -219,6 +286,11 @@ def normalize_text(value: str) -> str:
 
 def read_certificate_pages(path: str) -> tuple[int, list[dict]]:
     """Read certificate text and only extract tables from plausible machine pages."""
+    if Path(path).suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}:
+        text = _ocr_image_file(path)
+        if len(re.sub(r"\s+", "", text)) < 30:
+            raise RuntimeError("The image is too unclear for OCR to recognize a certificate. Upload a sharper, well-lit image or a searchable PDF.")
+        return 1, [{"page_number": 1, "text": text, "tables": []}]
     try:
         import pdfplumber
     except ImportError as exc:
@@ -228,6 +300,10 @@ def read_certificate_pages(path: str) -> tuple[int, list[dict]]:
         page_count = len(pdf.pages)
         for page_number, page in enumerate(pdf.pages, 1):
             text = page.extract_text() or ""
+            # Scanned pages often have no native text. Render only those pages
+            # and use the same Tesseract English/PSM-3 path as the converter.
+            if len(re.sub(r"\s+", "", text)) < 30:
+                text = _ocr_page(page, page_number)
             meaningful = re.sub(r"(?im)^\s*powered\s+by\s+tcpdf.*$", "", text).strip()
             meaningful = re.sub(r"(?m)^\s*\d+\s*/\s*\d+\s*$", "", meaningful).strip()
             if not meaningful:
@@ -245,6 +321,72 @@ def read_certificate_pages(path: str) -> tuple[int, list[dict]]:
             if meaningful:
                 result.append({"page_number": page_number, "text": text, "tables": tables})
     return page_count, result
+
+
+def classify_application_document(path: str) -> str:
+    """Classify a selected certificate/authorisation document from its content.
+
+    Images are accepted as authorisation letters. Scanned PDFs are OCR-read
+    before being classified as certificates or authorisation letters.
+    """
+    suffix = Path(path).suffix.lower()
+    if suffix in {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}:
+        try:
+            text = _ocr_image_file(path)
+        except RuntimeError:
+            return "unknown"
+        if re.search(r"\bCV\s*No\.?\s*:|Stamping\s+at\s+(?:Office|Site)|Machine\s+No\.?", text, re.I):
+            return "certificate"
+        return "authorization"
+    if suffix != ".pdf":
+        return "unknown"
+    try:
+        import pdfplumber
+        with pdfplumber.open(path) as pdf:
+            texts = []
+            for page in pdf.pages[:3]:
+                text = page.extract_text() or ""
+                if len(re.sub(r"\s+", "", text)) < 30:
+                    text = _ocr_page(page, page.page_number)
+                texts.append(text)
+            text = "\n".join(texts)
+    except Exception:
+        return "unknown"
+    if not text.strip():
+        return "unknown"
+    certificate = bool(
+        re.search(r"certificate\s+of\s+verification", text, re.I)
+        and re.search(r"\bCV\s*No\.?\s*:", text, re.I)
+        and re.search(r"legal\s+metrology", text, re.I)
+    ) or bool(
+        re.search(r"\bCV\s*No\.?\s*:\s*[A-Z0-9/.-]+", text, re.I)
+        and re.search(r"\b(?:Machine\s+No\.?|Verification\s+Fee|Stamping\s+at\s+(?:Office|Site))\b", text, re.I)
+    )
+    authorization = bool(re.search(
+        r"authori[sz](?:ation|ed|e)|hereby\s+(?:authori[sz]e|permit)|"
+        r"letter\s+of\s+authori[sz]ation|to\s+whom\s+it\s+may\s+concern",
+        text, re.I,
+    ))
+    if certificate and not authorization:
+        return "certificate"
+    if authorization and not certificate:
+        return "authorization"
+    if certificate:
+        return "certificate"
+    return "unknown"
+
+
+def is_already_applied_portal_notice(text: str) -> bool:
+    """Recognize the portal's duplicate-certificate safeguard message."""
+    normalized = re.sub(r"\s+", " ", str(text or "")).strip()
+    patterns = (
+        r"(?:cannot|can\s+not|unable\s+to)\s+apply.{0,120}(?:certificate|cv).{0,80}already\s+(?:been\s+)?applied",
+        r"(?:certificate|cv).{0,80}already\s+(?:been\s+)?applied",
+        r"already\s+(?:been\s+)?applied.{0,100}(?:certificate|cv|application)",
+        r"application.{0,100}(?:already\s+(?:been\s+)?(?:applied|submitted|processed)|duplicate)",
+        r"(?:duplicate|already\s+exists).{0,100}(?:certificate|cv|application)",
+    )
+    return any(re.search(pattern, normalized, re.I) for pattern in patterns)
 
 
 def first(pattern: str, text: str, flags=re.I | re.S) -> str:
@@ -592,6 +734,7 @@ class PortalWorker(threading.Thread):
         self.ready_for_submit = False
         self.final_edit_retry_used = False
         self.workflow_step = 0
+        self.browser_disconnected = threading.Event()
         self.waiting_for_login = False
         self.session_authenticated = False
         self.login_attempt_at = 0.0
@@ -604,6 +747,28 @@ class PortalWorker(threading.Thread):
         self.application_queue: list[dict] = []
         self.application_queue_index = -1
         self.portal_zoom_state = ""
+        self._dialog_watch_page = None
+        self.last_portal_dialog_message = ""
+
+    def _capture_portal_dialog(self, dialog):
+        """Capture script alerts so portal duplicate warnings are not swallowed."""
+        self.last_portal_dialog_message = str(dialog.message or "").strip()
+        try:
+            if dialog.type == "alert":
+                dialog.accept()
+            else:
+                dialog.dismiss()
+        except Exception:
+            pass
+
+    def _watch_portal_dialogs(self):
+        if self.page is None or self._dialog_watch_page is self.page:
+            return
+        try:
+            self.page.on("dialog", self._capture_portal_dialog)
+            self._dialog_watch_page = self.page
+        except Exception:
+            pass
 
     def _publish_fill_report(self, report):
         self.messages.put(("details", report))
@@ -631,6 +796,11 @@ class PortalWorker(threading.Thread):
                 self.browser = browser
                 self.context = context
                 self.owns_browser = not attached
+                self.browser_disconnected.clear()
+                try:
+                    browser.on("disconnected", lambda *_args: self.browser_disconnected.set())
+                except Exception:
+                    pass
                 self.page = self._find_active_portal_page(context)
                 if self.page is None:
                     self.page = context.new_page()
@@ -647,6 +817,16 @@ class PortalWorker(threading.Thread):
                 try:
                     cmd, payload = self.commands.get(timeout=0.5)
                 except queue.Empty:
+                    if self.browser_disconnected.is_set():
+                        self.pending_application = None
+                        self.waiting_for_login = False
+                        self.ready_for_submit = False
+                        self.session_authenticated = False
+                        self.messages.put((
+                            "error",
+                            "The Chromium window was closed or disconnected. The current draft remains in the assistant; reopen the browser session and retry. No replacement browser was started automatically.",
+                        ))
+                        break
                     if self.waiting_for_login:
                         try:
                             self._restore_active_portal_page()
@@ -659,6 +839,16 @@ class PortalWorker(threading.Thread):
                                 self._submit_login_after_captcha()
                                 self._report_login_failure_if_due()
                         except Exception as exc:
+                            if self.browser_disconnected.is_set():
+                                self.pending_application = None
+                                self.waiting_for_login = False
+                                self.ready_for_submit = False
+                                self.session_authenticated = False
+                                self.messages.put((
+                                    "error",
+                                    "The Chromium window was closed or disconnected. The current draft remains in the assistant; reopen the browser session and retry. No replacement browser was started automatically.",
+                                ))
+                                break
                             try:
                                 page_open = self.page is not None and not self.page.is_closed()
                             except Exception:
@@ -682,6 +872,16 @@ class PortalWorker(threading.Thread):
                                 self._report_login_failure_if_due()
                                 continue
                         except Exception as exc:
+                            if self.browser_disconnected.is_set():
+                                self.pending_application = None
+                                self.waiting_for_login = False
+                                self.ready_for_submit = False
+                                self.session_authenticated = False
+                                self.messages.put((
+                                    "error",
+                                    "The Chromium window was closed or disconnected. The current draft remains in the assistant; reopen the browser session and retry. No replacement browser was started automatically.",
+                                ))
+                                break
                             self.messages.put(("error", f"The active Chromium session could not be checked. It was left open and no replacement browser was started. {exc}"))
                             continue
                         application = self.pending_application
@@ -799,6 +999,16 @@ class PortalWorker(threading.Thread):
                             self._fill_login(payload["credentials"])
                             self.messages.put(("status", "Updated the login form with the edited saved credentials. Complete the CAPTCHA again to retry."))
                 except Exception as e:
+                    if self.browser_disconnected.is_set():
+                        self.pending_application = None
+                        self.waiting_for_login = False
+                        self.ready_for_submit = False
+                        self.session_authenticated = False
+                        self.messages.put((
+                            "error",
+                            "The Chromium window was closed or disconnected. The current draft remains in the assistant; reopen the browser session and retry. No replacement browser was started automatically.",
+                        ))
+                        break
                     self.messages.put(("error", f"Portal action stopped safely: {e}"))
             try:
                 if self.context is not None and self.owns_browser:
@@ -1339,10 +1549,21 @@ class PortalWorker(threading.Thread):
             str(value or ""), re.I,
         ))
 
+    @staticmethod
+    def _is_labour_stamping_receipt_url(value):
+        """Recognize Labour's per-application receipt page as a safe portal page."""
+        return bool(re.match(
+            r"^https?://labour\.tn\.gov\.in/services/applications/stampingreceipt/\d+(?:[/?#]|$)",
+            str(value or "").strip(), re.I,
+        ))
+
     @classmethod
     def _is_payment_gateway_page(cls, page):
         try:
-            return cls._looks_like_payment_gateway(page.url)
+            current_url = page.url
+            if cls._is_labour_stamping_receipt_url(current_url):
+                return False
+            return cls._looks_like_payment_gateway(current_url)
         except Exception:
             return False
 
@@ -3265,6 +3486,38 @@ class PortalWorker(threading.Thread):
         control.evaluate("el => el.blur()")
         return True
 
+    def _raise_if_certificate_already_applied(self):
+        """Stop immediately when the portal rejects the current CV/application pair."""
+        page = self.page
+        dialog_text = self.last_portal_dialog_message
+        self.last_portal_dialog_message = ""
+        if dialog_text and is_already_applied_portal_notice(dialog_text):
+            raise RuntimeError("Cannot apply as the certificate is already applied.")
+        surfaced_text = []
+        for selector in (
+            '[role="alert"]', ".alert", ".alert-danger", ".toast", ".toast-message",
+            ".toast-body", ".error-message", ".invalid-feedback", ".text-danger",
+            ".red-text.text-darken-2", ".swal2-popup",
+        ):
+            try:
+                for element in page.locator(selector).all():
+                    if element.is_visible():
+                        text = element.inner_text(timeout=300)
+                        if text:
+                            surfaced_text.append(text)
+            except Exception:
+                continue
+        try:
+            body_text = page.locator("body").inner_text(timeout=700)
+        except Exception:
+            body_text = ""
+        candidates = surfaced_text + [body_text]
+        notice = next((text for text in candidates if is_already_applied_portal_notice(text)), "")
+        if notice:
+            raise RuntimeError("Cannot apply as the certificate is already applied.")
+        if dialog_text:
+            raise RuntimeError(f"The portal displayed a message while checking certificate details: {dialog_text}")
+
     def _fill_items_and_previous_information(self, groups, machines, skipped, filled, fallback_application_number=""):
         page = self.page
         category_selector = "select[id*='stampinglabourmeasures'][id$='stamping-type-id']:visible"
@@ -3697,6 +3950,7 @@ class PortalWorker(threading.Thread):
             skipped.append(f"Previous Information: prepared {len(online_controls())} Online row(s), needs {desired_rows}; no identifiers were entered")
             return
 
+        self._watch_portal_dialogs()
         date_rows = []
         states = online_controls()
         for index, machine in enumerate(machines):
@@ -3772,6 +4026,11 @@ class PortalWorker(threading.Thread):
                     skipped.append(f"Previous Information {label} for machine {index + 1}: {exc}")
                     identifier_ok = False
             if identifier_ok:
+                # The portal checks duplicate applications after the
+                # application and previous-certificate identifiers are both
+                # present. Inspect that response before continuing to later
+                # Previous Information rows or page sections.
+                self._raise_if_certificate_already_applied()
                 try:
                     date_handle = date_control.element_handle()
                 except Exception:
@@ -4618,6 +4877,7 @@ class App(tk.Tk):
         self.theme_mode = "Auto"
         self.text_zoom = 1.0
         self._theme_widgets_applied = False
+        self._restore_hotkey_thread = None
         self.msgq: queue.Queue = queue.Queue()
         self.pdf_msgq: queue.Queue = queue.Queue()
         self._pdf_reading = False
@@ -4647,13 +4907,108 @@ class App(tk.Tk):
         self._theme_widgets_applied = False
         self._load_profile()
         self.after(250, self._poll)
+        self.after(600, self._start_restore_hotkey)
         self._refresh_system_theme()
+
+    def _start_restore_hotkey(self):
+        """Install Ctrl+Alt+Shift+R to bring this window back above Chromium."""
+        if os.name != "nt" or self._restore_hotkey_thread is not None:
+            return
+        try:
+            child_hwnd = wintypes.HWND(self.winfo_id())
+        except tk.TclError:
+            return
+
+        def listen_for_restore():
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            hotkey_id = 0x5341
+            wm_hotkey = 0x0312
+            modifiers = 0x0001 | 0x0002 | 0x0004  # Alt + Ctrl + Shift
+            try:
+                user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+                user32.RegisterHotKey.restype = wintypes.BOOL
+                user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+                user32.UnregisterHotKey.restype = wintypes.BOOL
+                user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+                user32.GetMessageW.restype = ctypes.c_int
+                user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+                user32.GetAncestor.restype = wintypes.HWND
+                user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+                user32.FindWindowW.restype = wintypes.HWND
+                user32.IsWindow.argtypes = [wintypes.HWND]
+                user32.IsWindow.restype = wintypes.BOOL
+                user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+                user32.ShowWindowAsync.restype = wintypes.BOOL
+                user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+                user32.SetForegroundWindow.restype = wintypes.BOOL
+                user32.BringWindowToTop.argtypes = [wintypes.HWND]
+                user32.BringWindowToTop.restype = wintypes.BOOL
+                user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+                user32.SetWindowPos.restype = wintypes.BOOL
+                user32.GetForegroundWindow.restype = wintypes.HWND
+                user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+                user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+                user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+                user32.AttachThreadInput.restype = wintypes.BOOL
+                kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+                # Tk's widget handle can be a child of the actual window. Resolve
+                # the native top-level HWND so Windows restores the visible app.
+                hwnd = user32.GetAncestor(child_hwnd, 2)  # GA_ROOT
+                if not user32.IsWindow(hwnd):
+                    hwnd = user32.FindWindowW(None, APP_NAME)
+                if not user32.IsWindow(hwnd):
+                    return
+                registered_ids = []
+                for candidate_id, virtual_key in ((hotkey_id, ord("R")), (hotkey_id + 1, 0x7B)):
+                    if user32.RegisterHotKey(None, candidate_id, modifiers, virtual_key):
+                        registered_ids.append(candidate_id)
+                if not registered_ids:
+                    return
+                message = wintypes.MSG()
+                while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+                    if message.message == wm_hotkey and int(message.wParam) in registered_ids:
+                        user32.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
+                        current_thread = kernel32.GetCurrentThreadId()
+                        foreground = user32.GetForegroundWindow()
+                        foreground_thread = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+                        target_thread = user32.GetWindowThreadProcessId(hwnd, None)
+                        attached_threads = []
+                        for thread_id in {foreground_thread, target_thread}:
+                            if thread_id and thread_id != current_thread and user32.AttachThreadInput(current_thread, thread_id, True):
+                                attached_threads.append(thread_id)
+                        try:
+                            user32.BringWindowToTop(hwnd)
+                            # Temporarily put it at the front, then remove the
+                            # topmost flag so it does not stay above other apps.
+                            flags = 0x0001 | 0x0002 | 0x0040  # NOSIZE | NOMOVE | SHOWWINDOW
+                            user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, flags)
+                            user32.SetWindowPos(hwnd, wintypes.HWND(-2), 0, 0, 0, 0, flags)
+                            user32.SetForegroundWindow(hwnd)
+                        finally:
+                            for thread_id in attached_threads:
+                                user32.AttachThreadInput(current_thread, thread_id, False)
+                for registered_id in registered_ids:
+                    user32.UnregisterHotKey(None, registered_id)
+            except Exception:
+                pass
+
+        self._restore_hotkey_thread = threading.Thread(
+            target=listen_for_restore, name="WindowRestoreHotkey", daemon=True
+        )
+        self._restore_hotkey_thread.start()
 
     def _styles(self):
         style = ttk.Style(self)
         style.theme_use("clam")
         self._apply_theme(self._system_dark_mode())
-        style.configure("TButton", font=("Segoe UI Semibold", max(9, int(round(14 * 0.8 * self.text_zoom)))), padding=(16, 12))
+        style.configure("TButton", font=("Segoe UI Semibold", max(9, int(round(14 * self.text_zoom)))), padding=(16, 12))
+        style.configure(
+            "MachineDelete.TButton", foreground="#c62828",
+            font=("Segoe UI Symbol", max(10, int(round(15 * self.text_zoom))),),
+            padding=(4, 1), width=3,
+        )
+        style.map("MachineDelete.TButton", foreground=[("active", "#b71c1c"), ("pressed", "#8e0000")])
 
     @staticmethod
     def _copy_text_to_clipboard(value, widget):
@@ -4763,8 +5118,15 @@ class App(tk.Tk):
 
     def _show_copyable_error(self, title, message, parent=None):
         """Show an error in selectable text with a one-click copy action."""
+        if parent is None:
+            try:
+                if self.state() == "iconic":
+                    self.deiconify()
+                self.lift()
+            except tk.TclError:
+                pass
         p = getattr(self, "palette", {"bg": "#f3f6fa", "card": "#ffffff", "fg": "#243247", "border": "#c5ccd6", "selection": "#b7d7f0"})
-        text_scale = 0.8 * getattr(self, "text_zoom", 1.0)
+        text_scale = getattr(self, "text_zoom", 1.0)
         readable_font = max(9, int(round(14 * text_scale)))
         dialog = tk.Toplevel(parent or self)
         dialog.title(title)
@@ -4831,6 +5193,8 @@ class App(tk.Tk):
         text.bind("<Control-c>", copy_error)
         text.bind("<Control-C>", copy_error)
         dialog.grab_set()
+        dialog.lift()
+        dialog.focus_force()
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
 
     def _system_dark_mode(self):
@@ -4850,8 +5214,8 @@ class App(tk.Tk):
         else:
             self.palette = {"bg": "#f1f4f8", "card": "#ffffff", "fg": "#101828", "muted": "#475467", "title": "#102a4c", "input": "#ffffff", "disabled_input": "#e4e7ec", "border": "#667085", "accent": "#0b4f8a", "accent_active": "#083b68", "selection": "#c8e1f3"}
         p = self.palette
-        # 100% is deliberately 80% of the original default text size.
-        font_size = lambda points: max(9, int(round(points * 0.8 * self.text_zoom)))
+        # Apply text zoom relative to the current 100% default.
+        font_size = lambda points: max(9, int(round(points * self.text_zoom)))
         self.configure(bg=p["bg"])
         if hasattr(self, "scroll_canvas"):
             self.scroll_canvas.configure(bg=p["bg"])
@@ -4865,6 +5229,7 @@ class App(tk.Tk):
         style.configure("Section.TLabel", background=p["card"], foreground=p["title"], font=("Segoe UI Semibold", font_size(17)))
         style.configure("Card.TLabel", background=p["card"], foreground=p["fg"], font=("Segoe UI", font_size(15)))
         style.configure("Muted.Card.TLabel", background=p["card"], foreground=p["muted"], font=("Segoe UI", font_size(14)))
+        style.configure("UploadedFile.Card.TLabel", background=p["card"], foreground=p["title"], font=("Segoe UI Semibold", font_size(14)))
         style.configure("ZoomValue.TLabel", background=p["bg"], foreground=p["fg"], font=("Segoe UI Semibold", font_size(12)))
         style.configure("TEntry", fieldbackground=p["input"], foreground=p["fg"], bordercolor=p["border"], font=("Segoe UI", font_size(15)), padding=(7, 7))
         style.map("TEntry", fieldbackground=[("disabled", p["disabled_input"])], foreground=[("disabled", disabled_fg)])
@@ -4875,6 +5240,8 @@ class App(tk.Tk):
         style.configure("TButton", background=p["card"], foreground=p["fg"], font=("Segoe UI Semibold", font_size(14)), padding=(16, 12))
         style.map("TButton", background=[("active", p["border"]), ("disabled", p["bg"])], foreground=[("disabled", disabled_fg)])
         style.configure("Primary.TButton", background=p["accent"], foreground="white", font=("Segoe UI Semibold", font_size(14)), padding=(16, 12))
+        style.configure("FileLoaded.TButton", background="#1f8a45", foreground="white", font=("Segoe UI Semibold", font_size(14)), padding=(16, 12))
+        style.map("FileLoaded.TButton", background=[("active", "#176b35"), ("disabled", p["bg"])], foreground=[("disabled", disabled_fg)])
         style.configure("Zoom.TButton", background=p["card"], foreground=p["fg"], font=("Segoe UI Semibold", font_size(13)), padding=(5, 2))
         style.map("Zoom.TButton", background=[("active", p["border"])])
         style.map("Primary.TButton", background=[("active", p["accent_active"])])
@@ -5021,7 +5388,7 @@ class App(tk.Tk):
         ttk.Label(zoom_controls, textvariable=self.text_zoom_var, style="ZoomValue.TLabel", width=5, anchor="center").pack(side="left", padx=2)
         ttk.Button(zoom_controls, text="A−", style="Zoom.TButton", command=lambda: self._change_text_zoom(-0.05)).pack(side="left", padx=2)
         ttk.Button(zoom_controls, text="A+", style="Zoom.TButton", command=lambda: self._change_text_zoom(0.05)).pack(side="left", padx=2)
-        ttk.Label(outer, text="Read a Previous CV or stamping input transcription, prepare the stamping form, and review before submission.", style="Sub.TLabel").pack(anchor="w", pady=(2, 16))
+        ttk.Label(outer, text="Read a Previous CV or stamping input transcription, prepare the stamping form, and review before submission. If hidden behind Chromium, press Ctrl+Alt+Shift+R to restore.", style="Sub.TLabel", wraplength=1050, justify="left").pack(anchor="w", pady=(2, 16))
         canvas = tk.Canvas(outer, bg=self.palette["bg"], highlightthickness=0)
         scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
         body = ttk.Frame(canvas)
@@ -5052,9 +5419,9 @@ class App(tk.Tk):
         docs = self._card(body, "Documents")
         self._file_row(
             docs,
-            "PDF to read machine data (Previous CV or stamping input transcription)",
+            "Previous CV / machine data (PDF or JPG/PNG image)",
             "certificate",
-            ("PDF files", "*.pdf"),
+            ("PDF or image files", "*.pdf *.jpg *.jpeg *.png *.bmp *.tif *.tiff"),
         )
         self._file_row(docs, "Authorisation letter from user / owner", "authorization", ("PDF or image", "*.pdf *.jpg *.jpeg *.png"))
         self.use_separate_upload_var = tk.BooleanVar(value=False)
@@ -5168,6 +5535,10 @@ class App(tk.Tk):
         button = ttk.Button(frame, text="Choose file", command=lambda: self.choose_file(key, file_filter), state="normal" if enabled else "disabled")
         button.pack(side="right")
         self.file_buttons[key] = button
+        self.file_display_labels = getattr(self, "file_display_labels", {})
+        self.file_display_labels[key] = display_label
+        display_label.configure(style="UploadedFile.Card.TLabel")
+        self._refresh_file_row_state(key)
 
         def show_file_menu(event):
             path = str(self.files.get(key, "")).strip()
@@ -5199,6 +5570,61 @@ class App(tk.Tk):
         if self.use_separate_upload_var.get():
             return self.files.get("portal_upload", "")
         return self.files.get("certificate", "")
+
+    def _refresh_file_row_state(self, key):
+        """Show a green Choose file button when that document slot is populated."""
+        button = self.file_buttons.get(key)
+        if button is None:
+            return
+        has_file = bool(str(self.files.get(key, "")).strip())
+        if has_file:
+            button.configure(style="FileLoaded.TButton")
+        else:
+            button.configure(style="TButton")
+
+    def _normalize_application_document_slots(self):
+        """Correct certificate/authorisation PDFs placed in the opposite row."""
+        certificate = str(self.files.get("certificate", "")).strip()
+        authorization = str(self.files.get("authorization", "")).strip()
+        certificate_kind = classify_application_document(certificate) if certificate else "unknown"
+        authorization_kind = classify_application_document(authorization) if authorization else "unknown"
+
+        if certificate_kind == "authorization" and authorization_kind == "certificate":
+            certificate, authorization = authorization, certificate
+        elif certificate_kind == "authorization" and not authorization:
+            authorization, certificate = certificate, ""
+        elif authorization_kind == "certificate" and not certificate:
+            certificate, authorization = authorization, ""
+
+        self.files["certificate"] = certificate
+        self.files["authorization"] = authorization
+        for key in ("certificate", "authorization"):
+            display = self.files.get(key + "_display")
+            path = self.files.get(key, "")
+            if display is not None:
+                display.set(Path(path).name if path else "No file selected")
+        return (
+            classify_application_document(certificate) if certificate else "unknown",
+            classify_application_document(authorization) if authorization else "unknown",
+        )
+
+    def _validate_application_documents(self, show_error=True):
+        certificate_kind, authorization_kind = self._normalize_application_document_slots()
+        certificate = str(self.files.get("certificate", "")).strip()
+        authorization = str(self.files.get("authorization", "")).strip()
+        if not certificate:
+            message = "Missing certificate. Select a Previous CV or stamping certificate PDF to read and fill the application."
+        elif certificate_kind == "authorization":
+            message = "Missing certificate. The selected PDF is an authorisation letter; select a Previous CV or stamping certificate PDF."
+        elif not authorization:
+            message = "Missing authorization letter. Select the user/owner authorisation letter PDF or image."
+        elif authorization_kind == "certificate":
+            message = "Missing authorization letter. Both selected PDFs were recognized as Previous CV certificates; select the user/owner authorisation letter."
+        else:
+            return True
+        if show_error:
+            self._show_copyable_error("Application document required", message)
+        return False
 
     def _on_address_source_changed(self):
         enabled = bool(self.use_different_address_var.get())
@@ -5234,9 +5660,31 @@ class App(tk.Tk):
     def choose_file(self, key, file_filter):
         path = filedialog.askopenfilename(filetypes=[file_filter, ("All files", "*.*")])
         if path:
+            previous_certificate_path = self.files.get("certificate", "")
             self.files[key] = path
             self.files[key + "_display"].set(Path(path).name)
-            if key == "address_source":
+            self._refresh_file_row_state(key)
+            if key in {"certificate", "authorization"}:
+                self._normalize_application_document_slots()
+                selected_certificate_path = self.files.get("certificate", "")
+                is_new_certificate = selected_certificate_path != previous_certificate_path
+                if key == "certificate" and Path(selected_certificate_path) == Path(path):
+                    # Choosing a CV starts a new application draft even when
+                    # the user intentionally reuses the same source file.
+                    is_new_certificate = True
+                if is_new_certificate:
+                    self._reset_stamping_choices_for_new_certificate()
+                self.confirmed_application_payloads = []
+                self.confirmed_stamping_place = ""
+                self.draft_confirmed.set(False)
+                self.draft_confirmation_status.set("Application documents changed; reread and confirm the draft.")
+                self.status.set(
+                    "New certificate selected. Read the PDF to use its Office/Site mode; "
+                    "you can change that choice for this draft."
+                    if is_new_certificate else
+                    "Certificate and authorisation files were checked and assigned by document type."
+                )
+            elif key == "address_source":
                 self._on_address_source_changed()
             elif key == "portal_upload":
                 self._on_portal_upload_changed()
@@ -5279,7 +5727,7 @@ class App(tk.Tk):
         self.machine_all_display_keys = machine_keys
         self.machine_display_keys = self._visible_machine_display_keys()
         self.machine_display_headers = machine_headers
-        records = machine_data or [{name: values.get(name, "") for name in machine_keys}]
+        records = machine_data if machine_data is not None else [{name: values.get(name, "") for name in machine_keys}]
         for machine_index, record in enumerate(records):
             row_vars = {}
             for name in machine_keys:
@@ -5362,6 +5810,7 @@ class App(tk.Tk):
         for key in ("certificate", "authorization", "address_source", "portal_upload"):
             self.files[key] = ""
             self.files[key + "_display"].set("No file selected")
+            self._refresh_file_row_state(key)
         self.use_separate_upload_var.set(False)
         self._on_portal_upload_changed()
         self.use_different_address_var.set(False)
@@ -5409,7 +5858,8 @@ class App(tk.Tk):
                 title = f"Machine {machine_index + 1}" + (f" — {machine_type}" if machine_type else "")
                 if certificate_no:
                     title += f" (CV {certificate_no})"
-                ttk.Label(self.machine_field_frame, text=title, style="Muted.Card.TLabel", wraplength=max(500, self.winfo_width() - 100), justify="left").grid(row=label_row, column=0, columnspan=columns, sticky="w", padx=3, pady=(8, 1))
+                ttk.Label(self.machine_field_frame, text=title, style="Muted.Card.TLabel", wraplength=max(500, self.winfo_width() - 100), justify="left").grid(row=label_row, column=0, columnspan=max(1, columns - 1), sticky="w", padx=3, pady=(8, 1))
+                self._machine_delete_button(machine_index, label_row, columns - 1, columns)
                 for col, name in enumerate(keys):
                     entry = ttk.Entry(self.machine_field_frame, textvariable=row_vars[name], width=11)
                     entry.grid(row=field_row, column=col, sticky="ew", padx=3, pady=3)
@@ -5424,7 +5874,8 @@ class App(tk.Tk):
             title = f"Machine {machine_index + 1}" + (f" — {machine_type}" if machine_type else "")
             if certificate_no:
                 title += f" (CV {certificate_no})"
-            ttk.Label(self.machine_field_frame, text=title, style="Muted.Card.TLabel", wraplength=max(350, self.winfo_width() - 100), justify="left").grid(row=base_row, column=0, columnspan=columns, sticky="w", padx=3, pady=(8, 2))
+            ttk.Label(self.machine_field_frame, text=title, style="Muted.Card.TLabel", wraplength=max(350, self.winfo_width() - 100), justify="left").grid(row=base_row, column=0, columnspan=max(1, columns - 1), sticky="w", padx=3, pady=(8, 2))
+            self._machine_delete_button(machine_index, base_row, columns - 1, columns)
             for index, name in enumerate(keys):
                 row_offset = 1 + (index // columns) * 2
                 col = index % columns
@@ -5435,10 +5886,10 @@ class App(tk.Tk):
                 entry.bind("<KeyRelease>", self._on_draft_field_edited, add="+")
 
     def read_pdf(self):
-        path = self.files.get("certificate")
-        if not path:
-            self._show_copyable_error("Previous certificate required", "Select the previous CV or purchase invoice PDF first.")
+        self._normalize_application_document_slots()
+        if not self._validate_application_documents():
             return
+        path = self.files.get("certificate")
         use_address_source = bool(self.use_different_address_var.get())
         address_path = self.files.get("address_source", "") if use_address_source else ""
         if use_address_source and not address_path:
@@ -5584,8 +6035,131 @@ class App(tk.Tk):
             record = dict(self.machine_metadata[index]) if index < len(self.machine_metadata) else {}
             record.update({key: variable.get().strip() for key, variable in row.items()})
             edited_machines.append(record)
-        if edited_machines:
-            state["machines"] = edited_machines
+        state["machines"] = edited_machines
+
+    def _machine_records_from_editor(self):
+        records = []
+        for index, row in enumerate(self.machine_rows):
+            record = dict(self.machine_metadata[index]) if index < len(self.machine_metadata) else {}
+            record.update({key: variable.get().strip() for key, variable in row.items()})
+            records.append(record)
+        return records
+
+    @staticmethod
+    def _sync_primary_cv_fields(fields, machines):
+        """Keep page-one CV identifiers tied to the first remaining machine page."""
+        first_machine = machines[0] if machines else {}
+        for key in ("Previous CV number", "Previous CV date", "Application number"):
+            fields[key] = str(first_machine.get(key, "") or "").strip()
+
+    def _sync_visible_primary_cv_fields(self, machines):
+        first_machine = machines[0] if machines else {}
+        for key in ("Previous CV number", "Previous CV date", "Application number"):
+            variable = self.vars.get(key)
+            if variable is not None:
+                variable.set(str(first_machine.get(key, "") or "").strip())
+
+    def _refresh_application_part_labels(self):
+        if not self.application_part_states:
+            labels = ("Part 1 of 1",)
+            self.application_part_row.pack_forget()
+            self.start_all_parts_button.pack_forget()
+            self.application_part_status.set("")
+        else:
+            total = len(self.application_part_states)
+            labels = tuple(
+                f"Part {index + 1} of {total} ({len(part.get('machines', []))} machines)"
+                for index, part in enumerate(self.application_part_states)
+            )
+            if total > 1:
+                self.application_part_row.pack(fill="x", pady=(0, 8))
+                self.start_all_parts_button.pack(side="right")
+                count = sum(len(part.get("machines", [])) for part in self.application_part_states)
+                sizes = " + ".join(str(len(part.get("machines", []))) for part in self.application_part_states)
+                self.application_part_status.set(
+                    f"{count} machines remain in {total} application parts ({sizes}). "
+                    "Review each part and confirm it before filling."
+                )
+            else:
+                self.application_part_row.pack_forget()
+                self.start_all_parts_button.pack_forget()
+                self.application_part_status.set("")
+        self.application_part_combo.configure(values=labels)
+        self.active_application_part = min(max(self.active_application_part, 0), len(labels) - 1)
+        self.application_part_var.set(labels[self.active_application_part])
+
+    def _delete_machine_row(self, machine_index):
+        """Remove a reviewed machine so it is omitted from the confirmed payload."""
+        if machine_index < 0 or machine_index >= len(self.machine_rows):
+            return
+        record = self._machine_records_from_editor()[machine_index]
+        identifier = str(record.get("Machine number", "")).strip()
+        description = str(record.get("Instrument description", "")).strip()
+        label = identifier or description or f"Machine {machine_index + 1}"
+        if not messagebox.askyesno(
+            "Delete machine row",
+            f"Delete {label} from this draft? It will not be included when the application is filled.",
+            parent=self,
+        ):
+            return
+
+        self._store_active_application_part()
+        del self.machine_rows[machine_index]
+        if machine_index < len(self.machine_metadata):
+            del self.machine_metadata[machine_index]
+        self._on_draft_field_edited()
+
+        if self.application_part_states:
+            part_index = self.active_application_part
+            if 0 <= part_index < len(self.application_part_states):
+                part = self.application_part_states[part_index]
+                part["machines"] = self._machine_records_from_editor()
+                self._sync_primary_cv_fields(part.setdefault("fields", {}), part["machines"])
+                self._sync_visible_primary_cv_fields(part["machines"])
+                if not part["machines"] and len(self.application_part_states) > 1:
+                    fields = dict(part.get("fields", {}))
+                    del self.application_part_states[part_index]
+                    if self.application_part_states:
+                        self.active_application_part = min(part_index, len(self.application_part_states) - 1)
+                        self._refresh_application_part_labels()
+                        selected_part = self.application_part_states[self.active_application_part]
+                        self._set_fields(selected_part["fields"], selected_part["machines"])
+                    else:
+                        self.active_application_part = 0
+                        self._refresh_application_part_labels()
+                        self._set_fields(fields, [])
+                else:
+                    self._refresh_application_part_labels()
+                    self._render_machine_fields()
+            else:
+                self._render_machine_fields()
+        else:
+            remaining_records = self._machine_records_from_editor()
+            self._sync_visible_primary_cv_fields(remaining_records)
+            self._render_machine_fields()
+
+        self._on_draft_field_edited()
+        remaining = (
+            sum(len(part.get("machines", [])) for part in self.application_part_states)
+            if self.application_part_states else len(self.machine_rows)
+        )
+        active_records = self._machine_records_from_editor()
+        primary_cv = str(active_records[0].get("Previous CV number", "")).strip() if active_records else ""
+        primary_cv_note = f" First-page Previous CV is now {primary_cv}." if primary_cv else ""
+        self.draft_confirmation_status.set(
+            f"Removed {label}. {remaining} machine row(s) remain.{primary_cv_note} "
+            "Confirm the updated draft before filling."
+        )
+
+    def _machine_delete_button(self, machine_index, row, column, columns):
+        button = ttk.Button(
+            self.machine_field_frame,
+            text="🗑",
+            style="MachineDelete.TButton",
+            command=lambda index=machine_index: self._delete_machine_row(index),
+        )
+        button.configure(cursor="hand2")
+        button.grid(row=row, column=column, columnspan=max(1, columns - column), sticky="e", padx=4, pady=(7, 1))
 
     def _on_application_part_changed(self, _event=None):
         if len(self.application_part_states) < 2:
@@ -5853,6 +6427,8 @@ class App(tk.Tk):
             self._show_copyable_error("Sign-in needed", "Choose an email from the dropdown or add an account.")
             return
         self._remember_selected_account()
+        if not self._validate_application_documents():
+            return
         if not self.files.get("certificate") or not self.machine_rows:
             self._show_copyable_error("PDF draft required", "Choose the previous CV PDF and select Read PDF and fill draft first.")
             return
@@ -5874,6 +6450,8 @@ class App(tk.Tk):
             self._show_copyable_error("Sign-in details needed", "Choose an email from the saved account dropdown first.")
             return
         self._remember_selected_account()
+        if not self._validate_application_documents():
+            return
         if not self.files.get("certificate") or not self.machine_rows:
             self._show_copyable_error("PDF draft required", "Choose the Previous CV PDF and select Read PDF and fill draft first.")
             return
@@ -5905,6 +6483,8 @@ class App(tk.Tk):
             self._show_copyable_error("Sign-in details needed", "Choose an email from the saved account dropdown first.")
             return
         self._remember_selected_account()
+        if not self._validate_application_documents():
+            return
         if len(self.application_part_states) < 2:
             self._show_copyable_error("No split parts", "Read a PDF with more than 40 machine records first.")
             return
@@ -6020,16 +6600,42 @@ class App(tk.Tk):
         if not is_site:
             self.site_status_var.set("Select")
 
-    def _on_application_choice_changed(self, _event=None):
+    def _reset_stamping_choices_for_new_certificate(self):
+        """Prevent the previous application's Office/Site choice leaking into this draft."""
+        self.stamping_place_var.set("Select")
+        self.site_status_var.set("Select")
+        self._sync_site_choice()
+        if "Stamping office/site" in self.vars:
+            self.vars["Stamping office/site"].set("")
+        if "Dormant / Other" in self.vars:
+            self.vars["Dormant / Other"].set("")
         self.confirmed_application_payloads = []
         self.confirmed_stamping_place = ""
-        self.draft_confirmed.set(False)
-        self.draft_confirmation_status.set("Choices changed; confirm the draft again.")
+        if hasattr(self, "draft_confirmed"):
+            self.draft_confirmed.set(False)
+
+    def _on_application_choice_changed(self, _event=None):
         self._sync_site_choice()
+        selected_place = self.stamping_place_var.get().strip()
+        selected_status = self.site_status_var.get().strip()
+        place_key = selected_place.casefold()
+        unchanged_confirmed_choice = bool(self.confirmed_application_payloads) and all(
+            str(payload.get("fields", {}).get("Stamping office/site", "")).strip().casefold() == place_key
+            and (
+                place_key != "site"
+                or str(payload.get("fields", {}).get("Dormant / Other", "")).strip().casefold()
+                == selected_status.casefold()
+            )
+            for payload in self.confirmed_application_payloads
+        )
+        if not unchanged_confirmed_choice:
+            self.confirmed_application_payloads = []
+            self.confirmed_stamping_place = ""
+            self.draft_confirmed.set(False)
+            self.draft_confirmation_status.set("Choices changed; confirm the draft again.")
         # Keep the visible draft fields aligned with the explicit choice. The
         # PDF's historical mode is only an initial suggestion and must not
         # remain visible as though it will be submitted after an override.
-        selected_place = self.stamping_place_var.get().strip()
         if "Stamping office/site" in self.vars:
             self.vars["Stamping office/site"].set(selected_place if selected_place in {"Office", "Site"} else "")
         if "Dormant / Other" in self.vars:
@@ -6039,6 +6645,8 @@ class App(tk.Tk):
             )
 
     def confirm_draft(self):
+        if not self._validate_application_documents():
+            return
         if not self.files.get("certificate") or not self.machine_rows:
             self._show_copyable_error("Read the PDF first", "Choose the certificate, then select Read PDF and fill draft before confirming.")
             return
@@ -6106,8 +6714,39 @@ class App(tk.Tk):
             raise IndexError("The confirmed application part is invalid.")
         return copy.deepcopy(self.confirmed_application_payloads[index])
 
+    def _restore_confirmation_if_unchanged(self):
+        """Restore a lost confirmation flag only when the current draft is identical.
+
+        A redraw or repeated button action can clear the BooleanVar while leaving
+        the confirmed payload snapshot intact. Comparing the complete payload
+        prevents stale confirmation from carrying over after any edits/files or
+        stamping-choice changes.
+        """
+        if self.draft_confirmed.get() and self.confirmed_application_payloads:
+            return True
+        if not self.confirmed_application_payloads:
+            return False
+        try:
+            index = self.active_application_part if self.application_part_states else 0
+            if index < 0 or index >= len(self.confirmed_application_payloads):
+                return False
+            current = self._application_payload(index if self.application_part_states else None)
+            if current != self.confirmed_application_payloads[index]:
+                return False
+        except Exception:
+            return False
+        self.confirmed_stamping_place = str(
+            self.confirmed_application_payloads[index].get("fields", {}).get("Stamping office/site", "")
+        ).strip()
+        self.draft_confirmed.set(True)
+        if self.confirmed_stamping_place:
+            self.draft_confirmation_status.set(
+                f"Draft confirmed for {self.confirmed_stamping_place} stamping. This selected mode will be used."
+            )
+        return True
+
     def _validate_draft_confirmation(self, show_error=True):
-        if not self.draft_confirmed.get() or not self.confirmed_application_payloads:
+        if not self._restore_confirmation_if_unchanged():
             if show_error:
                 self._show_copyable_error("Confirm the draft first", "Review the PDF values and select the confirmation box before starting or filling the application.")
             return False
