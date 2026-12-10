@@ -6,8 +6,12 @@ if (-not (Test-Path ".build-deps")) {
     New-Item -ItemType Directory -Path ".build-deps" | Out-Null
 }
 
-if (-not (Test-Path ".build-deps\playwright\__init__.py")) {
+if (-not (Test-Path ".build-deps\playwright\__init__.py") -or
+    -not (Test-Path ".build-deps\pytesseract\__init__.py") -or
+    -not (Test-Path ".build-deps\PIL\__init__.py") -or
+    -not (Test-Path ".build-deps\pypdfium2\__init__.py")) {
     python -m pip install --target .build-deps -r requirements.txt
+    if ($LASTEXITCODE -ne 0) { throw "Installing app and OCR dependencies failed." }
 }
 $env:PYTHONPATH = (Join-Path $project ".build-deps")
 $env:PLAYWRIGHT_BROWSERS_PATH = (Join-Path $project ".pw-browsers")
@@ -36,6 +40,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "Built: $project\dist\TN_Stamping_Assistant_v01.69.exe"
+Copy-Item -LiteralPath (Join-Path $project "Run Stamping Assistant.bat") -Destination (Join-Path $project "dist\Run Stamping Assistant.bat") -Force
 
 # Keep a readable local address-option cache beside the executable without
 # replacing snapshots accumulated by the user from live portal sessions.
