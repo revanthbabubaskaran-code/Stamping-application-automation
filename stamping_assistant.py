@@ -133,6 +133,16 @@ MACHINE_REVIEW_FIELDS = {
     "Maximum capacity", "Minimum capacity", "Verification interval (e/d)", "Class", "Quantity",
 }
 
+# Keep these draft values available to the autofill pipeline while omitting
+# their raw/internal controls from the user's visible application review.
+HIDDEN_DRAFT_REVIEW_FIELDS = {
+    "Repairer licence number", "PAN name", "PAN number", "PAN date",
+    "Applicant business name", "Applicant contact name", "Registered name",
+    "Registered email", "Registered mobile", "Repairer licence date",
+    "Stamping office/site", "Trader / establishment number",
+    "Used by / trader contact", "Dormant / Other",
+}
+
 
 def _blob(data: bytes):
     class DATA_BLOB(ctypes.Structure):
@@ -3565,27 +3575,38 @@ class PortalWorker(threading.Thread):
                 skipped.append(f"Item category/quantity {index + 1}")
 
         previous_scope = self._repeater_section_scope(r"Previous\s+Information", "select:visible")
+        # If several machines use the same Other State certificate number,
+        # one selected copy can be reused for each matching machine's portal row.
+        other_state_files_by_certificate = {}
+        for machine in machines:
+            if normalize_text(str(machine.get("Previous certificate type", "Online"))) not in {"other state", "otherstate"}:
+                continue
+            certificate_number = normalize_text(str(machine.get("Previous CV number", "")))
+            certificate_file = str(machine.get("Previous certificate file", "") or "").strip()
+            if certificate_number and certificate_file and Path(certificate_file).is_file():
+                other_state_files_by_certificate.setdefault(certificate_number, certificate_file)
         app_pattern = r"(?:application|app)\s*(?:number|no\b|num\b)"
         cv_pattern = r"(?:certificate|previous\s*cv|cv)\s*(?:number|no\b)"
         model_pattern = r"\bmodel\s*(?:name)?\b"
 
         def row_inputs(state_control):
-            """Locate identifier inputs in this Online row, never in another row."""
-            for depth in range(1, 10):
-                scope = state_control.locator("xpath=" + "/".join([".."] * depth))
-                scoped_selects = scope.locator("select:visible").all()
-                if len(scoped_selects) != 1:
-                    if len(scoped_selects) > 1:
-                        break
-                    continue
+            """Return the fields for this row's selected certificate type."""
+            scope = row_scope_for_state(state_control)
+            if scope is None:
+                return None
+            try:
                 inputs = scope.locator("input:visible:not([type='hidden']):not([type='button']):not([type='submit']):not([type='file']),textarea:visible").all()
-                if len(inputs) != 3:
-                    continue
-                # In the portal's Previous Information row DOM order is Date,
-                # Application Number, Certificate Number. The row-local
-                # structure is stable; avoid a document-wide accessible-label
-                # scan for every machine (quadratic on long certificates).
-                return inputs[1], inputs[2], inputs[0]
+                selected_type = self._norm(state_control.locator("option:checked").first.inner_text())
+                if selected_type in {"other state", "otherstate"}:
+                    # Other State has Date and Certificate Number; the app
+                    # number field is replaced by Stamping Type and upload.
+                    if len(inputs) >= 2:
+                        return None, inputs[1], inputs[0], scope
+                elif len(inputs) >= 3:
+                    # Online order is Date, Application Number, Certificate Number.
+                    return inputs[1], inputs[2], inputs[0], scope
+            except Exception:
+                pass
             return None
 
         def wait_for_row_inputs(state_control):
@@ -3596,6 +3617,51 @@ class PortalWorker(threading.Thread):
                     return result
                 page.wait_for_timeout(50)
             return None
+
+        def row_scope_for_state(state_control):
+            """Find the nearest row with one Online/Other State selector."""
+            for depth in range(1, 10):
+                scope = state_control.locator("xpath=" + "/".join([".."] * depth))
+                try:
+                    selects = scope.locator("select:visible").all()
+                    state_selects = [control for control in selects if is_online_state_control(control)]
+                    if len(state_selects) != 1:
+                        continue
+                    text_inputs = scope.locator("input:visible:not([type='hidden']):not([type='button']):not([type='submit']):not([type='file']),textarea:visible").count()
+                    selected_type = self._norm(state_control.locator("option:checked").first.inner_text())
+                    needed = 2 if selected_type in {"other state", "otherstate"} else 3
+                    if text_inputs >= needed:
+                        return scope
+                except Exception:
+                    continue
+            return None
+
+        def other_state_certificate_control(row_scope):
+            scope = row_scope
+            if scope is None:
+                return None
+            try:
+                files = scope.locator("input[type='file']")
+                return files.first if files.count() else None
+            except Exception:
+                return None
+
+        def select_other_state_stamping_type(state_control, instrument_type):
+            scope = row_scope_for_state(state_control)
+            if scope is None or not instrument_type:
+                return False
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                try:
+                    for control in scope.locator("select:visible").all():
+                        if is_online_state_control(control):
+                            continue
+                        if self._select_best(control, instrument_type):
+                            return True
+                except Exception:
+                    pass
+                page.wait_for_timeout(75)
+            return False
 
         select_snapshot_cache = {"at": 0.0, "rows": []}
 
@@ -3776,15 +3842,16 @@ class PortalWorker(threading.Thread):
                 pass
             return buttons
 
-        def select_online_when_ready(control, timeout=4):
+        def select_certificate_type_when_ready(control, certificate_type="Online", timeout=4):
+            requested = "Other State" if self._norm(certificate_type) in {"other state", "otherstate"} else "Online"
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 try:
                     if control.is_visible() and control.is_enabled():
                         selected_label = self._norm(control.locator("option:checked").first.inner_text())
-                        if selected_label == "online" or selected_label.startswith("online other state"):
+                        if selected_label == self._norm(requested):
                             return True
-                        if self._select_best(control, "Online"):
+                        if self._select_best(control, requested):
                             return True
                 except Exception:
                     pass
@@ -3803,10 +3870,10 @@ class PortalWorker(threading.Thread):
         if not states:
             skipped.append("Previous Information: Online/Other State control not found")
             return
-        # The portal may ignore Add while the first row is still set to its
-        # placeholder. Confirm Online before measuring rows or clicking Add.
-        if not select_online_when_ready(states[0]):
-            skipped.append("Previous Information: first Online/Other State option could not be selected; Add was not attempted")
+        # Keep every row Online while constructing the repeater. Other State
+        # reveals a different form layout and is selected after all rows exist.
+        if not select_certificate_type_when_ready(states[0], "Online"):
+            skipped.append("Previous Information: first Online option could not be selected; Add was not attempted")
             return
 
         desired_rows = len(machines)
@@ -3884,7 +3951,7 @@ class PortalWorker(threading.Thread):
                     except Exception:
                         selected = False
                     if not selected and is_online_state_control(model_control):
-                        selected = select_online_when_ready(model_control)
+                        selected = select_certificate_type_when_ready(model_control, "Online")
                     if not selected:
                         skipped.append(f"Previous Information Model for machine {row_index + 1} (item option not available: {model_value}; available model options: {model_options_summary(model_control)})")
                         return
@@ -3909,8 +3976,8 @@ class PortalWorker(threading.Thread):
                 skipped.append(f"Previous Information: could not create row {current_rows + 1}: {exc}")
                 return
 
-        # Finish converting every pre-existing Model Name row to Online before
-        # entering any identifiers. This keeps row creation/setup as a strict
+        # Finish converting every pre-existing Model Name row to its certificate
+        # type selector before entering any identifiers. This keeps row setup strict
         # first phase and application/certificate/date entry as the second.
         states = online_controls()
         models = model_controls()
@@ -3927,7 +3994,7 @@ class PortalWorker(threading.Thread):
             except Exception:
                 selected_model = False
             if not selected_model:
-                if is_online_state_control(model_control) and select_online_when_ready(model_control):
+                if is_online_state_control(model_control) and select_certificate_type_when_ready(model_control, "Online"):
                     states = online_controls()
                     models = model_controls()
                     filled.append(f"Previous Information Online {row_index + 1}")
@@ -3947,7 +4014,7 @@ class PortalWorker(threading.Thread):
                 return
             filled.append(f"Previous Information Model {row_index + 1}")
         if len(online_controls()) < desired_rows:
-            skipped.append(f"Previous Information: prepared {len(online_controls())} Online row(s), needs {desired_rows}; no identifiers were entered")
+            skipped.append(f"Previous Information: prepared {len(online_controls())} certificate row(s), needs {desired_rows}; no identifiers were entered")
             return
 
         self._watch_portal_dialogs()
@@ -3959,20 +4026,26 @@ class PortalWorker(threading.Thread):
                 continue
             state_control = states[index]
 
-            if state_control is None or not select_online_when_ready(state_control):
-                skipped.append(f"Previous Information Online option for machine {index + 1}")
+            certificate_type = str(machine.get("Previous certificate type", "Online") or "Online").strip()
+            if self._norm(certificate_type) not in {"online", "other state", "otherstate"}:
+                certificate_type = "Online"
+            if state_control is None or not select_certificate_type_when_ready(state_control, certificate_type):
+                skipped.append(f"Previous Information {certificate_type} option for machine {index + 1}")
                 continue
-            filled.append(f"Previous Information Online {index + 1}")
+            filled.append(f"Previous Information {certificate_type} {index + 1}")
             identifiers = wait_for_row_inputs(state_control)
             if identifiers is None:
                 skipped.append(f"Previous Information row {index + 1}: identifier inputs did not load in this row")
                 continue
-            app_control, cv_control, date_control = identifiers
+            app_control, cv_control, date_control, row_scope = identifiers
             app_no = machine.get("Application number", "") or shared_application_number
             cv_no = machine.get("Previous CV number", "")
             row_value_controls = []
             identifier_ok = True
-            for label, control, value in (("Application number", app_control, app_no), ("Certificate number", cv_control, cv_no)):
+            identifier_fields = [("Certificate number", cv_control, cv_no)]
+            if app_control is not None:
+                identifier_fields.insert(0, ("Application number", app_control, app_no))
+            for label, control, value in identifier_fields:
                 if not value:
                     reason = "source PDF application number unavailable" if label == "Application number" and not value else "control not found or source value unavailable"
                     skipped.append(f"Previous Information {label} for machine {index + 1} ({reason})")
@@ -4031,11 +4104,54 @@ class PortalWorker(threading.Thread):
                 # present. Inspect that response before continuing to later
                 # Previous Information rows or page sections.
                 self._raise_if_certificate_already_applied()
-                try:
-                    date_handle = date_control.element_handle()
-                except Exception:
-                    date_handle = None
-                date_rows.append((index, date_control, row_value_controls, False, date_handle))
+                if self._norm(certificate_type) in {"other state", "otherstate"}:
+                    date_value = str(machine.get("Previous CV date", "") or "").strip()
+                    if not date_value:
+                        skipped.append(f"Previous Information Certificate date for machine {index + 1} (required for Other State certificate)")
+                    else:
+                        try:
+                            self._fill_control(date_control, date_value)
+                            if self._field_value_matches(date_control, date_value):
+                                filled.append(f"Previous Information Certificate date {index + 1}")
+                            else:
+                                skipped.append(f"Previous Information Certificate date for machine {index + 1} (value did not persist)")
+                        except Exception as exc:
+                            skipped.append(f"Previous Information Certificate date for machine {index + 1}: {exc}")
+                    certificate_path = str(machine.get("Previous certificate file", "") or "").strip()
+                    if not certificate_path:
+                        certificate_path = other_state_files_by_certificate.get(normalize_text(cv_no), "")
+                    instrument_type = str(machine.get("Instrument description", "") or "").strip()
+                    if not select_other_state_stamping_type(state_control, instrument_type):
+                        skipped.append(f"Previous Information Stamping Type for machine {index + 1} (no matching option for {instrument_type or 'instrument type'})")
+                    upload_control = other_state_certificate_control(row_scope)
+                    if not certificate_path:
+                        skipped.append(f"Previous Information Other State certificate copy for machine {index + 1} (file not selected)")
+                    elif not upload_control:
+                        skipped.append(f"Previous Information Other State certificate copy for machine {index + 1} (portal certificate field not found in this row)")
+                    else:
+                        try:
+                            if not Path(certificate_path).is_file():
+                                raise FileNotFoundError(certificate_path)
+                            if Path(certificate_path).stat().st_size > 1024 * 1024:
+                                skipped.append(f"Previous Information Other State certificate copy for machine {index + 1} exceeds the portal's 1 MB limit")
+                            else:
+                                upload_control.set_input_files(certificate_path)
+                                try:
+                                    uploaded_name = upload_control.evaluate("el => el.files?.[0]?.name || ''")
+                                except Exception:
+                                    uploaded_name = Path(certificate_path).name
+                                if uploaded_name:
+                                    filled.append(f"Previous Information Other State certificate copy {index + 1}")
+                                else:
+                                    skipped.append(f"Previous Information Other State certificate copy for machine {index + 1} (portal did not accept the file)")
+                        except Exception as exc:
+                            skipped.append(f"Previous Information Other State certificate copy for machine {index + 1}: {exc}")
+                else:
+                    try:
+                        date_handle = date_control.element_handle()
+                    except Exception:
+                        date_handle = None
+                    date_rows.append((index, date_control, row_value_controls, False, date_handle))
             if (index + 1) % 3 == 0 or index + 1 == len(machines):
                 self.messages.put(("progress", f"Filling Previous Information identifiers: {index + 1}/{len(machines)}"))
 
@@ -4900,6 +5016,7 @@ class App(tk.Tk):
         self.vars = {}
         self.machine_rows = []
         self.machine_metadata = []
+        self.previous_info_editor_rows = []
         self.application_part_states = []
         self.active_application_part = 0
         self._styles()
@@ -5484,7 +5601,15 @@ class App(tk.Tk):
         self.application_part_info_label.pack(side="left", padx=(10, 0))
         self.machine_field_frame = ttk.Frame(machine, style="Card.TFrame")
         self.machine_field_frame.pack(fill="x")
+        ttk.Button(machine, text="Add machine row", command=self.add_machine_row, style="Primary.TButton").pack(anchor="w", pady=(8, 0))
         previous_info = self._card(body, "Previous Information")
+        ttk.Label(
+            previous_info,
+            text="PDF machine rows use Online automatically. Previous Information entries are shown only for machine rows you add manually.",
+            style="Muted.Card.TLabel", wraplength=930, justify="left",
+        ).pack(anchor="w", pady=(6, 8))
+        self.previous_info_editor_frame = ttk.Frame(previous_info, style="Card.TFrame")
+        self.previous_info_editor_frame.pack(fill="x")
         self.previous_info_status = tk.StringVar(value="No Previous Information errors.")
         self.previous_info_label = ttk.Label(previous_info, textvariable=self.previous_info_status, style="Muted.Card.TLabel",
                                              wraplength=930, justify="left")
@@ -5727,7 +5852,11 @@ class App(tk.Tk):
         self.machine_all_display_keys = machine_keys
         self.machine_display_keys = self._visible_machine_display_keys()
         self.machine_display_headers = machine_headers
-        records = machine_data if machine_data is not None else [{name: values.get(name, "") for name in machine_keys}]
+        # Start with no phantom machine. Each displayed machine and its
+        # Previous Information editor are created from a parsed row or by the
+        # user's Add machine row action.
+        records = machine_data if machine_data is not None else []
+        self.previous_info_editor_rows = []
         for machine_index, record in enumerate(records):
             row_vars = {}
             for name in machine_keys:
@@ -5736,8 +5865,25 @@ class App(tk.Tk):
                 if machine_index == 0:
                     self.vars[name] = var
             self.machine_rows.append(row_vars)
-            self.machine_metadata.append({key: value for key, value in record.items() if key not in machine_keys})
+            metadata = {key: value for key, value in record.items() if key not in machine_keys}
+            is_manual_machine = bool(metadata.get("Manual machine row", False))
+            previous_type = str(record.get("Previous certificate type", "Online") or "Online") if is_manual_machine else "Online"
+            if previous_type.casefold() not in {"online", "other state"}:
+                previous_type = "Online"
+            metadata["Previous certificate type"] = previous_type
+            if not is_manual_machine:
+                metadata["Previous certificate file"] = ""
+            self.machine_metadata.append(metadata)
+            info_vars = {
+                "type": tk.StringVar(value=previous_type),
+                "file": tk.StringVar(value=str(record.get("Previous certificate file", "") or "") if is_manual_machine else ""),
+                "machine_label": tk.StringVar(value=""),
+            }
+            self.previous_info_editor_rows.append(info_vars)
+            row_vars["Machine number"].trace_add("write", self._refresh_previous_info_machine_labels)
+        self._refresh_previous_info_machine_labels()
         self._render_machine_fields()
+        self._render_previous_info_fields()
         for name in FIELD_LABELS:
             if name in MACHINE_REVIEW_FIELDS:
                 continue
@@ -5779,6 +5925,8 @@ class App(tk.Tk):
         for name in FIELD_LABELS:
             if name in MACHINE_REVIEW_FIELDS or name not in self.vars:
                 continue
+            if name in HIDDEN_DRAFT_REVIEW_FIELDS:
+                continue
             if name in hidden_cv_fields and not self._show_previous_cv_details():
                 continue
             ttk.Label(self.first_page_field_frame, text=name, style="Card.TLabel").grid(
@@ -5791,6 +5939,7 @@ class App(tk.Tk):
         self.first_page_field_frame.columnconfigure(1, weight=1)
 
     def _on_draft_field_edited(self, _event=None):
+        self._sync_previous_info_editor_to_metadata()
         if getattr(self, "draft_confirmed", None) and self.draft_confirmed.get():
             self.draft_confirmed.set(False)
             self.confirmed_application_payloads = []
@@ -5884,6 +6033,143 @@ class App(tk.Tk):
                 entry = ttk.Entry(self.machine_field_frame, textvariable=row_vars[name], width=14)
                 entry.grid(row=base_row + row_offset + 1, column=col, sticky="ew", padx=3, pady=(0, 4))
                 entry.bind("<KeyRelease>", self._on_draft_field_edited, add="+")
+
+    def _render_previous_info_fields(self):
+        if not hasattr(self, "previous_info_editor_frame"):
+            return
+        for widget in self.previous_info_editor_frame.winfo_children():
+            widget.destroy()
+        for index, (row_vars, info_vars) in enumerate(zip(self.machine_rows, self.previous_info_editor_rows)):
+            if index >= len(self.machine_metadata) or not self.machine_metadata[index].get("Manual machine row", False):
+                continue
+            row = ttk.Frame(self.previous_info_editor_frame, style="Card.TFrame")
+            row.pack(fill="x", pady=(4, 8))
+            ttk.Label(row, textvariable=info_vars["machine_label"], style="Card.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", padx=(0, 12))
+            ttk.Label(row, text="Online / Other State", style="Card.TLabel").grid(row=0, column=2, sticky="w", padx=(6, 4))
+            type_combo = ttk.Combobox(row, textvariable=info_vars["type"], values=("Online", "Other State"), state="readonly", width=14)
+            type_combo.grid(row=0, column=3, sticky="w", padx=(0, 10))
+            type_combo.bind("<<ComboboxSelected>>", self._on_previous_certificate_type_changed, add="+")
+            other_state = normalize_text(info_vars["type"].get()) in {"other state", "otherstate"}
+
+            ttk.Label(row, text="Certificate number", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 4), pady=(5, 0))
+            cv_entry = ttk.Entry(row, textvariable=row_vars["Previous CV number"], width=20)
+            cv_entry.grid(row=2, column=0, sticky="ew", padx=(0, 10))
+            cv_entry.bind("<KeyRelease>", self._on_draft_field_edited, add="+")
+
+            ttk.Label(row, text="Certificate date", style="Card.TLabel").grid(row=1, column=1, sticky="w", padx=(4, 4), pady=(5, 0))
+            date_entry = ttk.Entry(row, textvariable=row_vars["Previous CV date"], width=14)
+            date_entry.grid(row=2, column=1, sticky="ew", padx=(0, 10))
+            date_entry.bind("<KeyRelease>", self._on_draft_field_edited, add="+")
+
+            selected_file = info_vars["file"].get().strip()
+            if other_state:
+                instrument_type = row_vars.get("Instrument description")
+                ttk.Label(row, text="Stamping type (from machine)", style="Card.TLabel").grid(row=1, column=2, sticky="w", padx=(4, 4), pady=(5, 0))
+                ttk.Label(row, textvariable=instrument_type, style="UploadedFile.Card.TLabel", wraplength=280, justify="left").grid(row=2, column=2, sticky="ew", padx=(0, 10))
+                ttk.Label(row, text="Other State certificate copy", style="Card.TLabel").grid(row=1, column=3, sticky="w", padx=(4, 4), pady=(5, 0))
+                file_button = ttk.Button(row, text="Choose certificate", command=lambda i=index: self._choose_previous_certificate(i))
+                file_button.grid(row=2, column=3, sticky="w", padx=(0, 8))
+                if selected_file:
+                    file_button.configure(style="FileLoaded.TButton")
+                file_label = ttk.Label(row, text=Path(selected_file).name if selected_file else "No certificate selected", style="UploadedFile.Card.TLabel", cursor="hand2")
+                file_label.grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
+                file_label.bind("<Button-3>", lambda event, i=index: self._previous_certificate_context_menu(event, i))
+            else:
+                ttk.Label(row, text="Application number", style="Card.TLabel").grid(row=1, column=2, sticky="w", padx=(4, 4), pady=(5, 0))
+                app_entry = ttk.Entry(row, textvariable=row_vars["Application number"], width=20)
+                app_entry.grid(row=2, column=2, columnspan=2, sticky="ew", padx=(0, 10))
+                app_entry.bind("<KeyRelease>", self._on_draft_field_edited, add="+")
+            for column in range(4):
+                row.columnconfigure(column, weight=1 if column != 3 else 0)
+
+    def _choose_previous_certificate(self, machine_index):
+        path = filedialog.askopenfilename(
+            parent=self,
+            title=f"Select previous certificate for machine {machine_index + 1}",
+            filetypes=[("Certificate files", "*.pdf *.jpg *.jpeg *.png *.bmp *.tif *.tiff"), ("All files", "*.*")],
+        )
+        if not path or machine_index >= len(self.previous_info_editor_rows):
+            return
+        self.previous_info_editor_rows[machine_index]["file"].set(path)
+        self._sync_previous_info_editor_to_metadata()
+        self._on_draft_field_edited()
+        self._render_previous_info_fields()
+
+    def _on_previous_certificate_type_changed(self, _event=None):
+        self._on_draft_field_edited()
+        self._render_previous_info_fields()
+
+    def _previous_certificate_context_menu(self, event, machine_index):
+        if machine_index >= len(self.previous_info_editor_rows):
+            return "break"
+        path = self.previous_info_editor_rows[machine_index]["file"].get().strip()
+        if not path:
+            return "break"
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Copy file path", command=lambda: self._copy_text_with_fallback(path, self))
+        menu.add_command(label="Copy file name", command=lambda: self._copy_text_with_fallback(Path(path).name, self))
+        menu.tk_popup(event.x_root, event.y_root)
+        menu.grab_release()
+        return "break"
+
+    def _sync_previous_info_editor_to_metadata(self):
+        for index, info_vars in enumerate(self.previous_info_editor_rows):
+            if index >= len(self.machine_metadata):
+                continue
+            is_manual_machine = bool(self.machine_metadata[index].get("Manual machine row", False))
+            self.machine_metadata[index]["Previous certificate type"] = (
+                info_vars["type"].get().strip() or "Online" if is_manual_machine else "Online"
+            )
+            self.machine_metadata[index]["Previous certificate file"] = (
+                info_vars["file"].get().strip() if is_manual_machine else ""
+            )
+
+    def _refresh_previous_info_machine_labels(self, *_args):
+        for index, (row_vars, info_vars) in enumerate(zip(self.machine_rows, self.previous_info_editor_rows)):
+            machine_no = row_vars.get("Machine number")
+            value = machine_no.get().strip() if machine_no else ""
+            info_vars["machine_label"].set(
+                f"Machine {index + 1} — No. {value}" if value
+                else f"Machine {index + 1} — enter machine number above"
+            )
+
+    def add_machine_row(self):
+        if self.application_part_states:
+            self._store_active_application_part()
+            all_records = [dict(row) for part in self.application_part_states for row in part.get("machines", [])]
+            fields = dict(self.application_part_states[self.active_application_part].get("fields", {}))
+            self.application_part_states = []
+            self.active_application_part = 0
+            self._set_fields(fields, all_records)
+            self.application_part_row.pack_forget()
+            self.start_all_parts_button.pack_forget()
+            self.application_part_status.set("")
+        records = self._machine_records_from_editor()
+        row = {key: tk.StringVar(value="") for key in self.machine_all_display_keys}
+        row["Quantity"].set("1")
+        row["Application number"].set(str(records[-1].get("Application number", "") if records else self.vars.get("Application number", tk.StringVar()).get()))
+        self.machine_rows.append(row)
+        source_pages = []
+        for record in records:
+            try:
+                source_pages.append(int(record.get("Source PDF page", 0) or 0))
+            except (TypeError, ValueError):
+                continue
+        next_page = max(source_pages, default=0) + 1
+        self.machine_metadata.append({
+            "Source PDF page": next_page,
+            "Previous certificate type": "Online",
+            "Previous certificate file": "",
+            "Manual machine row": True,
+        })
+        info_vars = {"type": tk.StringVar(value="Online"), "file": tk.StringVar(value=""), "machine_label": tk.StringVar(value="")}
+        self.previous_info_editor_rows.append(info_vars)
+        row["Machine number"].trace_add("write", self._refresh_previous_info_machine_labels)
+        self._refresh_previous_info_machine_labels()
+        self._on_draft_field_edited()
+        self._render_machine_fields()
+        self._render_previous_info_fields()
+        self.draft_confirmation_status.set(f"Added machine {len(self.machine_rows)}. Enter its machine details and matching Previous Information certificate, then confirm the draft.")
 
     def read_pdf(self):
         self._normalize_application_document_slots()
@@ -6031,6 +6317,7 @@ class App(tk.Tk):
             if key not in MACHINE_REVIEW_FIELDS
         }
         edited_machines = []
+        self._sync_previous_info_editor_to_metadata()
         for index, row in enumerate(self.machine_rows):
             record = dict(self.machine_metadata[index]) if index < len(self.machine_metadata) else {}
             record.update({key: variable.get().strip() for key, variable in row.items()})
@@ -6038,6 +6325,7 @@ class App(tk.Tk):
         state["machines"] = edited_machines
 
     def _machine_records_from_editor(self):
+        self._sync_previous_info_editor_to_metadata()
         records = []
         for index, row in enumerate(self.machine_rows):
             record = dict(self.machine_metadata[index]) if index < len(self.machine_metadata) else {}
@@ -6107,6 +6395,8 @@ class App(tk.Tk):
         del self.machine_rows[machine_index]
         if machine_index < len(self.machine_metadata):
             del self.machine_metadata[machine_index]
+        if machine_index < len(self.previous_info_editor_rows):
+            del self.previous_info_editor_rows[machine_index]
         self._on_draft_field_edited()
 
         if self.application_part_states:
@@ -6131,12 +6421,14 @@ class App(tk.Tk):
                 else:
                     self._refresh_application_part_labels()
                     self._render_machine_fields()
+                    self._render_previous_info_fields()
             else:
                 self._render_machine_fields()
         else:
             remaining_records = self._machine_records_from_editor()
             self._sync_visible_primary_cv_fields(remaining_records)
             self._render_machine_fields()
+            self._render_previous_info_fields()
 
         self._on_draft_field_edited()
         remaining = (
@@ -6650,6 +6942,39 @@ class App(tk.Tk):
         if not self.files.get("certificate") or not self.machine_rows:
             self._show_copyable_error("Read the PDF first", "Choose the certificate, then select Read PDF and fill draft before confirming.")
             return
+        other_state_issues = []
+        draft_records = self._machine_records_from_editor()
+        other_state_files_by_certificate = {}
+        for record in draft_records:
+            if normalize_text(str(record.get("Previous certificate type", "Online"))) not in {"other state", "otherstate"}:
+                continue
+            number = normalize_text(str(record.get("Previous CV number", "")))
+            path = str(record.get("Previous certificate file", "")).strip()
+            if number and path and Path(path).is_file():
+                other_state_files_by_certificate.setdefault(number, path)
+        for index, record in enumerate(draft_records, start=1):
+            if normalize_text(str(record.get("Previous certificate type", "Online"))) not in {"other state", "otherstate"}:
+                continue
+            if not str(record.get("Previous CV number", "")).strip():
+                other_state_issues.append(f"Machine {index}: certificate number")
+            if not str(record.get("Previous CV date", "")).strip():
+                other_state_issues.append(f"Machine {index}: certificate date")
+            certificate_copy = str(record.get("Previous certificate file", "")).strip()
+            if not certificate_copy:
+                certificate_copy = other_state_files_by_certificate.get(
+                    normalize_text(str(record.get("Previous CV number", ""))), ""
+                )
+            if not certificate_copy or not Path(certificate_copy).is_file():
+                other_state_issues.append(f"Machine {index}: Other State certificate copy")
+            elif Path(certificate_copy).stat().st_size > 1024 * 1024:
+                other_state_issues.append(f"Machine {index}: certificate copy exceeds 1 MB")
+        if other_state_issues:
+            self._show_copyable_error(
+                "Other State certificate details required",
+                "Complete the Previous Information details for each Other State machine before confirming:\n\n"
+                + "\n".join(other_state_issues),
+            )
+            return
         if self.use_separate_upload_var.get() and not self.files.get("portal_upload"):
             self._show_copyable_error(
                 "Portal upload PDF required",
@@ -6852,5 +7177,4 @@ class App(tk.Tk):
 
 if __name__ == "__main__":
     App().mainloop()
-
 

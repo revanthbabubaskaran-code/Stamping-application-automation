@@ -18,6 +18,8 @@ rem Errors use selectable copyable dialogs; right-click a selected document to c
 rem One Start / new application button selects login or current-session reuse.
 rem New application navigation pauses safely if a redirect to SBI payment is active.
 rem Page two waits and rescans the live machine table, then confirms each row before moving on.
+rem PDF machine rows use Online; only manually added machine rows show editable Previous Information fields.
+rem An Other State certificate copy is reused for manual machine rows with the same certificate number.
 rem PDF license numbers are separated from appended validity dates.
 rem A- / A+ adjusts text from 75% to 150%, with 100% as the default.
 setlocal
@@ -34,7 +36,6 @@ echo The stamping executable was not found.
 echo Run build.ps1 first, or place this launcher beside TN_Stamping_Assistant_v01.69.exe.
 pause
 exit /b 1
-
 
 
 
